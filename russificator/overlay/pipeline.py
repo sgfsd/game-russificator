@@ -10,6 +10,12 @@
 букв): реплика пропала, сцена сменилась — перевод убирается на следующем же кадре, без ожидания
 распознавания. Промах распознавания надпись не убирает: отпечаток на месте — надпись тоже.
 
+Сцена движется (камера, прокрутка, табличка в 3D) — надпись ведёт свой следящий
+(:class:`~.anchor.Anchor`): она не считается пропавшей, пока её буквы видны где-то рядом, перевод
+переносится за ней, а распознавание, прочитав её снова на новом месте, узнаёт ту же надпись и не
+переводит заново. Смена всей картинки (новая сцена) убирает только те надписи, которые следящий
+потерял.
+
 Перевод — по предложениям (:func:`~.text.sentences`): у реплики, которая допечатывается,
 готовые предложения переведены и больше не меняются. Показывается надпись целиком, когда
 подтверждено, что текст не меняется (картинка вокруг неё замерла или два прочтения совпали), и
@@ -21,8 +27,9 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 from . import pixels, text
 from .text import Line, Rect
@@ -62,6 +69,16 @@ GONE = 0.4
 GONE_HOLD = 0.15
 #: перевод предложения, которое переводить не нужно (имя, код): показывается оригинал
 SKIP = "\x00"
+#: надпись, которая двигалась и потерялась (ушла за край, сцена сменилась): перевод скрыт сразу, а
+#: сама надпись забывается через столько секунд, если не нашлась снова
+LOST_HOLD = 0.6
+#: сколько секунд кадров слежения хранить — догнать надпись от кадра, с которого её распознали
+RING_SPAN = 1.5
+RING_STEP = 0.03
+#: догоняя надпись по запасу, кадры берутся не чаще (точки ищутся с прогнозом и по пирамиде)
+CATCHUP_STEP = 0.12
+#: сменилась такая доля кадра — сцена движется целиком (камера), а не печатается реплика
+MOTION_SHARE = 0.25
 
 
 @dataclass(eq=False)
@@ -94,11 +111,32 @@ class LiveBlock:
     #: кэш картинки «перевод на месте» (overlay.inline) и для какого перевода она нарисована
     patch: object = None
     patch_text: Optional[str] = None
+    #: следящий (:class:`~.anchor.Anchor`): где надпись сейчас, если сцена движется
+    anchor: object = None
     extra: dict = field(default_factory=dict)
 
     @property
     def key(self) -> str:
         return text.normalize(self.text)
+
+    def tracked(self, now: float) -> bool:
+        """Надпись ведёт следящий (она сдвинулась с места, где прочитана, или сцена движется):
+        отпечаток с исходного кадра для неё не годится."""
+        a = self.anchor
+        return a is not None and a.ok and (not a.static or a.moving(now))
+
+    @property
+    def where(self) -> Rect:
+        """Рамка надписи на экране сейчас."""
+        a = self.anchor
+        if a is not None and a.ok and not a.static:
+            return a.where()
+        return self.rect
+
+    def hidden(self, now: float) -> bool:
+        """Надпись двигалась и потеряна — перевод не показывать (место неизвестно)."""
+        a = self.anchor
+        return a is not None and a.lost and self.tracked(now)
 
     @property
     def line_height(self) -> float:
@@ -130,6 +168,9 @@ class Job:
     force: bool = False
     deep: bool = False
     cells: object = None                        # клетки, изменения в которых вызвали распознавание
+    #: где были надписи на кадре задания (сцена движется — к результату они уже в другом месте)
+    places: Dict[int, Rect] = field(default_factory=dict)
+    gray: object = None                         # кадр слежения этого кадра (:class:`~.anchor.Gray`)
 
 
 def grows(old: str, new: str) -> bool:
@@ -169,6 +210,13 @@ class Pipeline:
         self.deep_done = False                  # глубокий проход для этого неподвижного экрана был
         self.version = 0                        # растёт, когда меняется то, что нужно показать
         self.scene_cuts = 0
+        #: следить за надписями, когда сцена движется (кадр без наших плашек)
+        self.track = True
+        self.gray = None                        # кадр слежения последнего кадра
+        self.gray_now = False                   # …и он — этого кадра
+        self.ring: Deque[object] = deque()      # кадры слежения за RING_SPAN (догнать новые надписи)
+        self.frame_at = 0.0                     # когда снят последний кадр
+        self.motion_at = -1e9                   # когда в последний раз двигалась вся сцена
 
     # ------------------------------------------------------------ кадр
 
@@ -183,6 +231,8 @@ class Pipeline:
         переливы логотипа), проверяются всё реже (:meth:`_noise`)."""
         import numpy as np
         now = self.clock() if now is None else now
+        self.frame_at = now
+        self.gray_now = False
         c = pixels.cells(img, CELL)
         size = img.shape[:2]
         if self.cells is None or size != self.size or c.shape != self.cells.shape:
@@ -196,14 +246,23 @@ class Pipeline:
             self.strong_since = self.strong_changed = now - SETTLE
             self.static_since = now
             self._drop_all()
+            self.gray = None
+            self.ring.clear()
         else:
             delta = np.abs(c - self.cells)
             changed = delta > CELL_DELTA
             self.cells = c
             if changed.any():
+                if changed.mean() >= MOTION_SHARE:
+                    self.motion_at = now
+                if self.track and self.watch and (self.blocks or self.busy):
+                    self._track(img, changed, now)
                 if changed.mean() >= SCENE_CUT:
                     log.debug("новая сцена: сменилось %.0f%% кадра", changed.mean() * 100)
-                    self._drop_all()            # сменилась вся картинка — прежние надписи не ждём
+                    # сменилась вся картинка — прежние надписи не ждём, кроме тех, за которыми
+                    # следящий успел (камера повернулась, а надпись на месте в сцене)
+                    self._drop_all(keep=lambda b: b.anchor is not None and b.anchor.ok and not b.anchor.lost
+                                   and b.anchor.ncc >= 0.6 and b.anchor.last is self.gray)
                     self.scene_cuts += 1
                 self.dirty |= changed
                 self.changed_at[changed] = now
@@ -246,7 +305,85 @@ class Pipeline:
         self.last_job = now
         self.busy = True
         h, w = size
-        return Job(img.copy(), rect, now, full=rect == (0, 0, w, h), force=force, cells=cause)
+        places = {id(b): b.where for b in self._all()}
+        return Job(img.copy(), rect, now, full=rect == (0, 0, w, h), force=force, cells=cause, places=places,
+                   gray=self._gray(img, now) if self.track and self.watch else None)
+
+    # ------------------------------------------------------------ слежение
+
+    def _all(self) -> List[LiveBlock]:
+        out, seen = [], set()
+        for b in self.blocks:
+            for x in (b, b.prev):
+                if x is not None and id(x) not in seen:
+                    seen.add(id(x))
+                    out.append(x)
+        return out
+
+    def _gray(self, img, now: float):
+        """Кадр слежения этого кадра (один на кадр, общий для всех надписей)."""
+        from . import anchor
+        if self.gray_now and self.gray is not None:
+            return self.gray
+        g = anchor.Gray(img, now)
+        self.gray, self.gray_now = g, True
+        if not self.ring or now - self.ring[-1].at >= RING_STEP:
+            self.ring.append(g)
+            while self.ring and now - self.ring[0].at > RING_SPAN:
+                self.ring.popleft()
+            if len(self.ring) > 3:
+                self.ring[-4].light()           # старые кадры — без пирамид (пересчитаются, если нужно)
+        return g
+
+    def _track(self, img, changed, now: float) -> None:
+        """Сцена сменилась — следящие догоняют свои надписи. Надпись, вокруг которой ничего не
+        поменялось с её последнего положения, следящий не пересчитывает (сам сверяет окна точек
+        с тем кадром — так копится и медленное движение, незаметное от кадра к кадру)."""
+        blocks = [b for b in self._all() if b.anchor is not None and b.anchor.ok]
+        if not blocks:
+            if self.busy:
+                self._gray(img, now)            # кадр в запас: догнать надписи будущего распознавания
+            return
+        g = self._gray(img, now)
+        for b in blocks:
+            if b.anchor.last is not g:
+                b.anchor.update(g, now)
+
+    def _anchor(self, b: LiveBlock, job: Job, now: float):
+        """Следящий для надписи, прочитанной на кадре задания: догоняет её по запасу кадров до
+        нынешнего (распознавание шло, а камера двигалась)."""
+        if not self.track or job.gray is None:
+            return None
+        from . import anchor
+        try:
+            a = anchor.Anchor(job.gray, b.rect, b.line_height, job.at)
+        except Exception:  # noqa: BLE001
+            log.exception("следящий за надписью не создан")
+            return None
+        if not a.ok:
+            return None
+        last = job.at
+        for g in list(self.ring):
+            if g.at > last + CATCHUP_STEP and (self.gray is None or g.at < self.gray.at - 1e-6):
+                a.update(g, g.at, fast=True)
+                last = g.at
+                if a.lost:
+                    break
+        if self.gray is not None and self.gray.at > a.at and not a.lost:
+            a.update(self.gray, now)
+        return a
+
+    def changed_since(self, r: Rect, since: float) -> bool:
+        """Картинка в рамке ``r`` менялась после ``since`` (под неподвижной надписью едет сцена)."""
+        if self.changed_at is None:
+            return False
+        area = self._cells_of(r, self.changed_at)
+        return bool(area.size) and float(area.max()) >= since
+
+    def moving(self, now: Optional[float] = None) -> bool:
+        """На экране есть надписи, которые сейчас движутся вместе со сценой."""
+        now = self.clock() if now is None else now
+        return any(b.anchor is not None and b.anchor.ok and b.anchor.moving(now) for b in self.blocks)
 
     def _band(self, cause) -> Rect:
         """Полоса кадра (во всю ширину), где что-то сменилось, с полями; надписи, которые она
@@ -261,7 +398,8 @@ class Pipeline:
         while grown:
             grown = False
             for b in self.blocks:
-                by0, by1 = b.rect[1], b.rect[1] + b.rect[3]
+                r = b.where
+                by0, by1 = r[1], r[1] + r[3]
                 if by1 > y0 and by0 < y1 and (by0 < y0 or by1 > y1):
                     y0, y1 = min(y0, max(0, by0 - 4)), max(y1, min(h, by1 + 4))
                     grown = True
@@ -280,7 +418,7 @@ class Pipeline:
         """Когда в последний раз резко менялась окрестность надписи: она сама, продолжение строки
         справа и строка под ней (туда допечатывается текст). Плавная анимация фона не в счёт —
         иначе реплика на «живом» фоне не подтверждалась бы никогда."""
-        x, y, w, h = b.rect
+        x, y, w, h = b.where
         lh = max(8, int(b.line_height))
         r = (x, y, w + 3 * lh, h + int(1.5 * lh))
         area = self._cells_of(r, self.strong_at)
@@ -290,16 +428,32 @@ class Pipeline:
 
     # ------------------------------------------------------------ надписи
 
-    def _drop_all(self) -> None:
+    def _drop_all(self, keep=None) -> None:
         if self.blocks:
-            self.blocks = []
-            self.version += 1
+            kept = [b for b in self.blocks if keep(b)] if keep is not None else []
+            if len(kept) != len(self.blocks):
+                self.blocks = kept
+                self.version += 1
 
     @staticmethod
     def _gone(b: LiveBlock, img, now: float) -> bool:
         """Надписи на кадре больше нет: её точки сменились, и цвета букв в рамке почти не осталось —
         дольше GONE_HOLD. Точки сменились, а цвет на месте — надпись анимирована или её сменил
-        другой текст того же цвета: это решит распознавание (место изменилось — оно запустится)."""
+        другой текст того же цвета: это решит распознавание (место изменилось — оно запустится).
+
+        Надпись, которую ведёт следящий, пропала, если он её потерял (дольше LOST_HOLD; перевод
+        при этом скрыт сразу)."""
+        if b.tracked(now):
+            if not b.anchor.lost:
+                b.gone_since = None
+                return False
+            if b.gone_since is None:
+                b.gone_since = b.anchor.lost_at if b.anchor.lost_at is not None else now
+            return now - b.gone_since >= LOST_HOLD
+        a = b.anchor
+        if a is not None and a.ok and not a.lost and a.static and a.ink_still:
+            b.gone_since = None                 # буквы на месте, а фон под ними едет (интерфейс поверх 3D)
+            return False
         if b.probe is None or b.probe.changed(img) < GONE:
             b.gone_since = None
             return False
@@ -329,6 +483,14 @@ class Pipeline:
         for b in self.blocks:
             if b.confirmed:
                 continue
+            a = b.anchor
+            if a is not None and a.ok and (b.tracked(now) or now - self.motion_at < 0.5) and a.updates:
+                # сцена движется — вокруг надписи меняется всё; надпись та же, если следящий видит её
+                # такой же, как при прочтении, дольше CONFIRM
+                if not b.volatile and not a.lost and now - max(a.content_at, b.read_at) >= CONFIRM or b.agree >= 1:
+                    b.confirmed = True
+                    self.version += 1
+                continue
             last = self._last_change(b, now)
             wait = CONFIRM_TYPING if b.typing and not text.complete(b.parts[-1]) else CONFIRM
             steady = not b.volatile and b.read_at >= last - 1e-6 and now - last >= wait
@@ -343,21 +505,36 @@ class Pipeline:
         if job.img is None or job.img.shape[:2] != self.size:
             return
         band = job.rect
-        inside = [b for b in self.blocks if _overlap(b.rect, band) >= 0.5 * text.area(b.rect)]
+
+        def at(b: LiveBlock) -> Rect:             # где надпись была на кадре задания
+            return job.places.get(id(b), b.rect)
+
+        inside = [b for b in self.blocks if _overlap(at(b), band) >= 0.5 * text.area(at(b))]
         result = [b for b in self.blocks if b not in inside]
         taken = set()
         for nb in found:
             if job.force:
                 nb.confirmed = True
-            over = [ob for ob in inside if _overlap(ob.rect, nb.rect) > 0.2 * min(text.area(ob.rect),
-                                                                                    text.area(nb.rect))]
+            over = [ob for ob in inside if _overlap(at(ob), nb.rect) > 0.2 * min(text.area(at(ob)),
+                                                                                   text.area(nb.rect))]
             same = next((ob for ob in over if id(ob) not in taken and _same_text(ob, nb)), None)
+            if same is None:
+                # сцена движется, а следящий уверенно видит прежнюю надпись: обрывок её текста
+                # (смазанный кадр прочитан не целиком) её не заменяет
+                same = next((ob for ob in over if id(ob) not in taken and ob.tracked(now) and not ob.anchor.lost
+                             and ob.anchor.ncc >= 0.9 and nb.key and nb.key in ob.key), None)
+                if same is not None:
+                    taken.add(id(same))
+                    result.append(same)
+                    continue
             if same is not None:
                 # тот же текст: надпись остаётся как была (перевод, картинка, отпечаток)
                 taken.add(id(same))
                 same.agree += 1
                 if job.force:
                     same.confirmed = True
+                if self._moved(same, nb, at(same)):
+                    self._adopt(same, nb, job, now)
                 result.append(same)
                 log.debug("та же: %s", same.text[:50])
                 for ob in over:
@@ -394,11 +571,17 @@ class Pipeline:
                 nb.agree = 1                    # два прочтения подряд совпали
             for ob in over:
                 taken.add(id(ob))
+            nb.anchor = None if nb.skip else self._anchor(nb, job, now)
             result.append(nb)
             log.debug("новая%s%s: %s (заменила %d)", " (печатается)" if nb.typing else "",
                       " (прежний перевод остаётся)" if nb.prev is not None else "", nb.text[:50], len(over))
         for ob in inside:
             if id(ob) in taken:
+                continue
+            if ob.tracked(now):
+                # её ведёт следящий: распознавание по смазанному кадру могло её не прочитать
+                if not ob.anchor.lost:
+                    result.append(ob)
                 continue
             # распознавание её не нашло: пропала — или промах (отпечаток или цвет букв на месте — остаётся)
             if ob.probe is not None and (ob.probe.changed(job.img) < GONE or ob.probe.still_there(job.img)):
@@ -428,16 +611,36 @@ class Pipeline:
         self.noise_pause = min(cap, self.noise_pause * 2 if self.noise_pause else NOISE_FIRST)
         self.noise_until = now + self.noise_pause
 
-    def add_deep(self, found: List[LiveBlock]) -> List[LiveBlock]:
+    def _moved(self, old: LiveBlock, new: LiveBlock, was: Rect) -> bool:
+        """Та же надпись прочитана не там, где её видел следящий (потерял, сбился) или где она была
+        прочитана (следящего нет), — переносим надпись на новое место."""
+        a = old.anchor
+        if a is not None and a.ok and not a.lost:
+            return text.iou(was, new.rect) < 0.5
+        return text.iou(old.rect, new.rect) < 0.7
+
+    def _adopt(self, old: LiveBlock, new: LiveBlock, job: Job, now: float) -> None:
+        """Надпись прочитана на новом месте: место, отпечаток, кадр и следящий — новые, а перевод,
+        подтверждение и всё остальное — прежние (переводить заново не нужно)."""
+        old.lines, old.rect, old.probe, old.frame, old.read_at = new.lines, new.rect, new.probe, new.frame, new.read_at
+        old.patch, old.patch_text = None, None
+        old.gone_since = None
+        old.anchor = self._anchor(old, job, now)
+        self.version += 1
+
+    def add_deep(self, found: List[LiveBlock], job: Optional[Job] = None) -> List[LiveBlock]:
         """Надписи глубокого прохода: только новые места (готовое не трогается); экран неподвижен —
         текст подтверждён."""
         self.deep_done = True
         added = []
+        now = self.clock()
         for nb in found:
-            if any(_overlap(ob.rect, nb.rect) > 0 for ob in self.blocks):
+            if any(_overlap(ob.where, nb.rect) > 0 for ob in self.blocks):
                 continue
             nb.confirmed = True
             nb.deep = True
+            if job is not None:
+                nb.anchor = self._anchor(nb, job, now)
             self.blocks.append(nb)
             added.append(nb)
         if added:
@@ -488,11 +691,15 @@ class Pipeline:
                 useful = True
         return " ".join(out) if useful else None
 
-    def visible(self) -> List[Tuple[LiveBlock, str]]:
-        """Что показывать: готовые надписи, а на месте неготовых — их прежний перевод."""
+    def visible(self, now: Optional[float] = None) -> List[Tuple[LiveBlock, str]]:
+        """Что показывать: готовые надписи, а на месте неготовых — их прежний перевод. Надпись,
+        которую следящий потерял, не показывается (её место неизвестно)."""
+        now = self.clock() if now is None else now
         out: List[Tuple[LiveBlock, str]] = []
         seen = set()
         for b in self.blocks:
+            if b.hidden(now):
+                continue
             tr = self.translation(b)
             if tr is not None:
                 if b.prev is not None:
@@ -505,7 +712,7 @@ class Pipeline:
                 b.prev = None                   # готова, но переводить нечего — прежнее убираем
                 continue
             p = b.prev
-            if p is not None and id(p) not in seen:
+            if p is not None and id(p) not in seen and not p.hidden(now):
                 ptr = self.translation(p)
                 if ptr is not None:
                     seen.add(id(p))

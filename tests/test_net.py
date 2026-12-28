@@ -48,7 +48,8 @@ class Server:
                     self.end_headers()
                     self.wfile.write(page)
                     return
-                data = DATA if mode != "other" else DATA[:-1] + b"x"
+                # The alternate mirror must be different even if the random last byte was "x".
+                data = DATA if mode != "other" else DATA[:-1] + bytes([DATA[-1] ^ 1])
                 m = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
                 if mode == "norange" or not m:
                     start, end, code = 0, len(data) - 1, 200
@@ -56,15 +57,32 @@ class Server:
                     start = int(m.group(1))
                     end = int(m.group(2)) if m.group(2) else len(data) - 1
                     code = 206
+                if mode.startswith("range-") and self.headers.get("Range") != "bytes=0-0":
+                    if self.headers.get("Range"):
+                        if mode == "range-ignore":
+                            start, end, code = 0, len(data) - 1, 200
+                    elif mode == "range-damaged":
+                        data = b"!" * len(data)
+                    elif mode == "range-unavailable":
+                        self.send_error(503)
+                        return
                 body = data[start:end + 1]
                 self.send_response(code)
                 self.send_header("Content-Length", str(len(body)))
                 if code == 206:
                     self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
-                self.send_header("X-Linked-ETag", f'"{hashlib.sha256(data).hexdigest()}"')
+                # The stall is in the body. Do not hash 40 MiB concurrently on each
+                # request before headers, racing the simulated 0.8-second timeout.
+                digest = SHA if data is DATA else hashlib.sha256(data).hexdigest()
+                self.send_header("X-Linked-ETag", f'"{digest}"')
                 self.end_headers()
                 n = len(owner.requests)
                 try:
+                    if mode.startswith("range-") and code == 206 and len(body) > 1:
+                        if mode in ("range-damaged", "range-unavailable"):
+                            self.wfile.write(body[:1 << 20])
+                        time.sleep(2)
+                        return
                     if mode == "flaky" and len(body) > 1 << 20 and n % owner.flaky_every == 0:
                         self.wfile.write(body[: len(body) // 2])
                         self.connection.close()             # обрыв посреди передачи
@@ -230,3 +248,97 @@ def test_github_mirrors_follow_the_original():
     assert urls[0] == "https://github.com/a/b/releases/download/v1/x.zip" and urls[1] == "https://example.com/y"
     assert all(u.endswith("github.com/a/b/releases/download/v1/x.zip") for u in urls[2:])
     assert len(urls) == 2 + len(net.GITHUB_PROXIES)
+
+
+@pytest.mark.parametrize("mode", ["range-stall", "range-ignore"])
+def test_pinned_archive_retries_whole_get_after_range_probe(srv, tmp_path, monkeypatch, mode):
+    """#17: probe отвечает 206, но обычный Range висит или больше не поддерживается."""
+    from russificator.engines.unity import xunity
+    monkeypatch.setattr(net, "READ_TIMEOUT", 0.8)
+    monkeypatch.setattr(net, "STALL_LIMIT", 1)
+    monkeypatch.setattr(xunity.paths, "tools_dir", lambda: tmp_path)
+    monkeypatch.setattr(xunity, "sources", lambda url: [url])
+    monkeypatch.setitem(xunity.PINNED, "model.gguf", (SHA, SIZE))
+    events = []
+    dest = xunity._cached(srv.url(mode), lambda msg, frac: events.append(msg), None)
+    _check(dest)
+    assert (mode, "bytes=0-0") in srv.requests
+    assert any(r and r != "bytes=0-0" for _, r in srv.requests)
+    assert srv.requests.count((mode, None)) == 1
+    assert any("без Range" in msg for msg in events)
+    count = len(srv.requests)
+    assert xunity._cached(srv.url(mode), lambda *_: None, None) == dest
+    assert len(srv.requests) == count
+
+
+@pytest.mark.parametrize("mode", ["range-damaged", "range-unavailable"])
+def test_failed_plain_get_never_replaces_cache_or_discards_partial(srv, tmp_path, monkeypatch, mode):
+    """Полученный кусок остаётся для докачки, HTML/подмена не становятся готовым архивом."""
+    monkeypatch.setattr(net, "READ_TIMEOUT", 0.8)
+    monkeypatch.setattr(net, "STALL_LIMIT", 1)
+    dest = tmp_path / "prior.zip"
+    dest.write_bytes(b"previous")
+    before_fallback = []
+    whole = net._whole_pinned
+
+    def measure(*args, **kwargs):
+        before_fallback.append(net.partial_bytes(dest))
+        return whole(*args, **kwargs)
+
+    monkeypatch.setattr(net, "_whole_pinned", measure)
+    with pytest.raises(net.NetError, match="без Range"):
+        net.download(srv.url(mode), dest, sha256=SHA, expected_size=SIZE, strict=True, retries=0)
+    assert dest.read_bytes() == b"previous"
+    assert (mode, None) in srv.requests
+    assert 0 < net.partial_bytes(dest) < SIZE
+    assert before_fallback == [net.partial_bytes(dest)]
+    assert dest.with_name(dest.name + ".part.json").exists()
+    _check(net.download(srv.url("ok"), dest, sha256=SHA, expected_size=SIZE, strict=True))
+
+
+def test_cancelled_range_download_does_not_fall_back(srv, tmp_path, monkeypatch):
+    cancel = threading.Event()
+    monkeypatch.setattr(net, "READ_TIMEOUT", 0.8)
+    with pytest.raises(net.Cancelled):
+        net.download(srv.url("range-stall"), tmp_path / "test.zip", progress=lambda *_: cancel.set(),
+                     cancel=cancel, sha256=SHA, expected_size=SIZE, strict=True)
+    assert ("range-stall", None) not in srv.requests
+
+
+def test_atomic_finish_preserves_previous_file_if_replace_fails(tmp_path, monkeypatch):
+    dest, part = tmp_path / "archive", tmp_path / "archive.part"
+    dest.write_bytes(b"previous")
+    part.write_bytes(b"new")
+
+    def denied(src, dst):
+        raise PermissionError
+
+    monkeypatch.setattr(net.os, "replace", denied)
+    monkeypatch.setattr(net.time, "sleep", lambda _: None)
+    with pytest.raises(PermissionError):
+        net._finish(part, dest)
+    assert dest.read_bytes() == b"previous" and part.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_pinned_retry_with_nonrange_probe_does_not_use_sparse_size(srv, tmp_path, monkeypatch, available):
+    """After a failed ranged download, the next CDN may only support full requests."""
+    import json
+    dest = tmp_path / "bepinex.zip"
+    dest.write_bytes(b"old-file")
+    part = tmp_path / "bepinex.zip.part"
+    state = tmp_path / "bepinex.zip.part.json"
+    part.write_bytes(DATA[:1024])
+    with part.open("r+b") as f:
+        f.truncate(SIZE)
+    state.write_text(json.dumps({"size": SIZE, "sha256": SHA, "segs": [[0, SIZE, 1024]]}))
+    monkeypatch.setattr(net, "probe", lambda url: net.RemoteFile(url, SIZE, SHA, False))
+    if available:
+        _check(net.download(srv.url("norange"), dest, sha256=SHA, expected_size=SIZE, strict=True, retries=0))
+    else:
+        with pytest.raises(net.NetError):
+            net.download(srv.url("404"), dest, sha256=SHA, expected_size=SIZE, strict=True, retries=0)
+        assert dest.read_bytes() == b"old-file"
+        assert state.exists() and net.partial_bytes(dest) == 1024
+        assert part.stat().st_size == SIZE
+    assert [header for _, header in srv.requests] == [None]

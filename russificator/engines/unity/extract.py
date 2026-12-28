@@ -38,6 +38,8 @@ from ...core.universal import Entry, EntryStatus, TextKind
 from ...translation.filters import (halfwidth, looks_like_sentence, looks_spoken, looks_technical,
                                     looks_translatable)
 from ...translation.lang import cjk_letters, cjk_text, has_cjk
+from ...translation.natural import english_words as _english_words
+from ...translation import refs as _refs
 from . import direct, text_assets, unitypy_io
 from . import tmp_cyrillic as _tmp
 from .detect import UnityGame
@@ -100,15 +102,20 @@ class _Collector:
         self.ui: List[dict] = []           # компоненты текста: путь в сцене, размер шрифта (для resizer)
         self.prefixes: List[str] = []      # подписи из кода, к которым игра приклеивает текст («Pro Tip: »)
         self.pages: List[Entry] = []       # фразы страниц встроенного браузера
-        #: все встреченные строки до отбора -> где встретились (только для проверки полноты перевода)
-        self.seen: Optional[Dict[str, str]] = None
+        #: все встреченные строки до отбора -> где встретились: для второго прохода (``rescue``) и
+        #: проверки полноты перевода
+        self.seen: Optional[Dict[str, str]] = {}
         #: строки, найденные уверенно (не только «для словаря»): их можно вписывать и в данные игры
         self.confident: set = set()
         #: официальный русский самой игры (столбец базы I2): строка -> перевод разработчиков
         self.official: Dict[str, str] = {}
+        self.conflicting_official: set = set()
         #: файлы, где найден текст для данных игры: прямой перевод открывает только их бандлы Addressables
         #: (в Demonic Mahjong один такой бандл — 2,6 ГБ, лишнее чтение — полчаса и гигабайты памяти)
         self.text_files: set = set()
+        #: ссылки — строки, по которым игра ищет (поля-ключи, литералы кода, имена объектов и сцен): перевод
+        #: такой строки в данные игры не вписывается вслепую (см. ``translation.refs``)
+        self.refs = _refs.Refs()
 
     def see(self, text: str, origin: str) -> None:
         if self.seen is not None and isinstance(text, str) and text.strip() and len(text) <= 20000:
@@ -128,6 +135,16 @@ class _Collector:
         prev = self.items.get(text)
         if prev is None or (prev[0] == TextKind.OTHER and kind != TextKind.OTHER):
             self.items[text] = (kind, origin)
+
+    def add_official(self, source: str, translated: str) -> None:
+        """Use only unambiguous author translations with intact runtime tokens."""
+        from ...translation import markup
+        if (source in self.conflicting_official or not re.search("[А-Яа-яЁё]", translated)
+                or not markup.same_markup(source, translated)):
+            return
+        if self.official.setdefault(source, translated) != translated:
+            self.official.pop(source, None)
+            self.conflicting_official.add(source)
 
     def add_prefix(self, p: str) -> None:
         """Подпись, к которой игра приклеивает текст («Pro Tip: », «Narrator:: »): сама переводится как
@@ -196,6 +213,30 @@ def _is_bundle(path: Path) -> bool:
     return unitypy_io.layout(path) is not None
 
 
+def _remember_failures(gen) -> None:
+    """Неудачу построения структуры класса — тоже в кэш. UnityPy запоминает только удачные: на классе,
+    который построить не удаётся, каждая его копия (их в игре тысячи) заново запускала генератор — по
+    0,3–0,5 с. Loser (Unity 6000.4, 60 тысяч скриптов в data.unity3d): извлечение текста шло около часа,
+    внедрение — больше двух (issue #6)."""
+    orig = gen.get_nodes_up
+    failed: dict = {}
+
+    def get_nodes_up(assembly: str, fullname: str):
+        key = (assembly, fullname)
+        if key in failed:
+            raise ValueError(failed[key])
+        try:
+            node = orig(assembly, fullname)
+        except Exception as exc:  # noqa: BLE001
+            failed[key] = f"{fullname}: {exc}"
+            raise
+        if not node:
+            failed[key] = f"{fullname}: пустая структура"
+        return node
+
+    gen.get_nodes_up = get_nodes_up
+
+
 def _typetree_generator(game: UnityGame, warnings: List[str]):
     try:
         from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
@@ -210,6 +251,7 @@ def _typetree_generator(game: UnityGame, warnings: List[str]):
             gen.load_il2cpp(ga.read_bytes(), meta.read_bytes())
         else:
             gen.load_local_game(str(game.root))
+        _remember_failures(gen)
         return gen
     except Exception as exc:  # noqa: BLE001
         log.info("typetree не построен: %s", exc)
@@ -280,6 +322,9 @@ def extract_assets(game: UnityGame, col: _Collector, warnings: List[str], progre
                             col.add(val, TextKind.UI, f.name)
                     elif tname == "TextAsset":
                         text_assets_found.append(obj)
+                    elif tname == "GameObject":
+                        # имя объекта: код и данные находят по нему («Door To Club», «SpawnPoint»)
+                        col.refs.add(obj.peek_name(), _refs.NAME)
                 except Exception:  # noqa: BLE001
                     continue
             for obj in _drop_foreign_text_assets(text_assets_found):
@@ -349,7 +394,7 @@ def _from_text_asset(obj, col: _Collector, origin: str) -> None:
     where = f"{origin}:{name}"
     if text:
         text_assets.extract(text, lambda s: col.add(s, TextKind.OTHER, where), lambda s: col.see(s, where),
-                            tables=not NAMES_ASSET_RE.search(name), prefix=col.add_prefix)
+                            tables=not NAMES_ASSET_RE.search(name), prefix=col.add_prefix, official=col.add_official)
     elif text is None and not NAMES_ASSET_RE.search(name):
         _from_binary_table(raw, col, where)
 
@@ -401,7 +446,7 @@ def _from_i2(table: "direct.I2Table", col: _Collector, origin: str) -> None:
         if looks_translatable(s):
             col.add(s, TextKind.OTHER, origin)
             if s in table.russian:
-                col.official.setdefault(s, table.russian[s])
+                col.add_official(s, table.russian[s])
 
 
 def _from_utage_grids(grids: list, col: _Collector, origin: str) -> None:
@@ -432,8 +477,20 @@ def _walk_strings(node, col: _Collector, origin: str, depth: int, field: str = "
         if english is not None:
             _add_display(english, col, origin)
         for k, v in node.items():
-            if k in SKIP_FIELDS:
+            if k == "m_PersistentCalls":
+                for args in direct.event_captions(v):
+                    caption = args["m_StringArgument"]
+                    col.see(caption, origin)
+                    if looks_translatable(caption):
+                        col.add(caption, TextKind.UI, origin)
                 continue
+            if k in SKIP_FIELDS or _ref_field(k):
+                if isinstance(v, str):
+                    col.refs.add(v, _refs.KEY)          # id, name, scene, path…: по значению игра ищет
+                elif isinstance(v, list):
+                    col.refs.update(v[:5000], _refs.KEY)
+                if k in SKIP_FIELDS:
+                    continue
             if isinstance(v, str):
                 col.see(v, origin)
                 _maybe_add(v, k, col, origin)
@@ -451,6 +508,21 @@ def _walk_strings(node, col: _Collector, origin: str, depth: int, field: str = "
                 _maybe_add(v, field, col, origin)
             elif isinstance(v, (dict, list)):
                 _walk_strings(v, col, origin, depth + 1, field)
+
+
+#: «…Name»/«…Label» с такими словами — надпись для игрока (displayName, itemName, speakerName), а не ключ
+_SHOWN_NAME_RE = re.compile(r"display|title|caption|text|desc|nick|full|speaker|item|character|char|npc|person|"
+                            r"skill|ability|card|unit|weapon|armou?r|product|quest|location|place|area|button|menu|"
+                            r"option|ui|ingame|pretty|readable|localized|translated", re.I)
+
+
+def _ref_field(name: str) -> bool:
+    """Поле, по значению которого игра ищет (questId, targetScene, spawnPoint, levelName): его строки — ссылки.
+    Названия для экрана с «Name» на конце (displayName, itemName) — не ссылки."""
+    if not direct._key_field(name):
+        return False
+    words = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", name or "")
+    return not (words and words[-1].lower() in ("name", "names", "label") and _SHOWN_NAME_RE.search(name))
 
 
 #: письменности, по которым видно, что рядом лежат переводы строки на другие языки
@@ -494,47 +566,6 @@ def _add_display(v: str, col: _Collector, origin: str) -> None:
     if len(v) > 400 or not looks_spoken(v) or _format_text(v) or not _english_words(v):
         return
     col.add(v, TextKind.OTHER, origin, display_only=True)
-
-
-def _english_words(v: str) -> bool:
-    core = re.sub(r"[：，；！？]", lambda m: halfwidth(m.group(0)) + " ", v).strip()   # «WorkBench：Cultivate»
-    if re.search(r"[=_{}<>\[\]\|@#$^]", core):
-        return False                      # «time=0.5 x=200», «<tag>» — параметры и разметка, не фраза
-    if " " not in core and not re.fullmatch(r"[\"'«“(]?[A-Za-z][A-Za-z'-]*[.!?…,:;)\"'»”]*", core):
-        return False
-    words = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z']+", core)]
-    if not words:
-        return False
-    lex = _lexicon()
-    if not lex:
-        return True                       # словаря нет — признак места остаётся единственным
-    known = sum(1 for w in words if _known_word(w, lex) or _known_word(w.split("'")[0], lex))
-    return known >= max(1, 0.6 * len(words)) and any(len(w) >= 3 and _known_word(w, lex) for w in words)
-
-
-#: в словаре (SCOWL) только основы: нет «is», «recover», «refine» — словоформы проверяются по основе
-_FUNCTION_WORDS = frozenset("is are was were be been am has had does did an the of to in on at by for with "
-                            "and or not no it its this that".split())
-_SUFFIXES = ("ing", "ers", "ed", "es", "er", "ly", "s", "d")
-_PREFIXES = ("re", "un", "dis", "pre", "over", "out", "mis")
-
-
-def _known_word(w: str, lex, depth: int = 0) -> bool:
-    if w in lex or w in _FUNCTION_WORDS:
-        return True
-    for suf in _SUFFIXES:
-        stem = w[:-len(suf)]
-        if w.endswith(suf) and len(stem) >= 3 and (stem in lex or stem + "e" in lex):
-            return True
-    if depth == 0:
-        return any(w.startswith(p) and len(w) - len(p) >= 3 and _known_word(w[len(p):], lex, 1) for p in _PREFIXES)
-    return False
-
-
-@lru_cache(maxsize=1)
-def _lexicon() -> frozenset:
-    from ...overlay.words import lexicon
-    return frozenset(lexicon())
 
 
 def _maybe_add(v: str, field: str, col: _Collector, origin: str) -> None:
@@ -797,6 +828,8 @@ def extract_code_strings(game: UnityGame, col: _Collector, warnings: List[str]) 
                                 "«Живой перевод» поверх экрана.")
             elif not strings:
                 warnings.append("global-metadata.dat нестандартный — строки из кода переведутся в игре на лету.")
+    strings = list(strings)
+    col.refs.update(strings, _refs.CODE)        # код сравнивает и ищет по своим строкам
     for s in strings:
         col.see(s, "code")
         if looks_translatable(s, strict=True) and (looks_like_sentence(s) or _ui_word(s) or _format_text(s)):
@@ -1016,7 +1049,8 @@ def extract_loose_files(game: UnityGame, col: _Collector) -> int:
             continue
         before = len(col.items)
         origin = "StreamingAssets/" + p.relative_to(sa).as_posix()
-        text_assets.extract(text, lambda s, o=origin: col.add(s, TextKind.OTHER, o), lambda s, o=origin: col.see(s, o))
+        text_assets.extract(text, lambda s, o=origin: col.add(s, TextKind.OTHER, o),
+                            lambda s, o=origin: col.see(s, o), official=col.add_official)
         used += len(col.items) > before
     return used
 
@@ -1031,4 +1065,105 @@ def extract_all(game: UnityGame, progress: ProgressFn = _noop) -> Tuple[List[Ent
     progress("Строки из кода игры…", None)
     extract_code_strings(game, col, warnings)
     extract_browser_pages(game, col, progress)
-    return col.entries(), warnings, col
+    rescue(col)
+    col.refs.update(scene_names(game), _refs.NAME)
+    entries = col.entries()
+    n = _refs.guard(entries, col.refs)
+    if n:
+        log.info("Unity: %d строк совпали со ссылками (ключи, код, имена) — в данные игры их перевод не "
+                 "вписывается вслепую", n)
+    return entries, warnings, col
+
+
+def scene_names(game: UnityGame) -> List[str]:
+    """Имена сцен из настроек сборки (``globalgamemanagers``): по имени сцену грузит код
+    (``SceneManager.LoadScene("Neon District")``) и хранят данные — двери, порталы, точки перехода."""
+    out: List[str] = []
+    for name in ("globalgamemanagers", "data.unity3d"):
+        path = game.data / name
+        if not path.is_file():
+            continue
+        try:
+            env = unitypy_io.open_env(path)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("сцены не прочитаны из %s: %s", name, exc)
+            continue
+        try:
+            for obj in env.objects:
+                if obj.type.name != "BuildSettings":
+                    continue
+                try:
+                    tree = obj.read_typetree()
+                except Exception:  # noqa: BLE001
+                    continue
+                for scene in tree.get("scenes") or tree.get("m_Scenes") or []:
+                    if isinstance(scene, str) and scene:
+                        stem = re.split(r"[\\/]", scene)[-1]
+                        out.append(stem[:-6] if stem.lower().endswith(".unity") else stem)
+                        out.append(scene)
+        finally:
+            unitypy_io.release(env)
+        if out:
+            break
+    return out
+
+
+#: строки журнала и отладки из кода: игроку их не показывают, а переводить — время
+_LOG_RE = re.compile(r"\b(?:failed|error|invalid|null|not found|cannot|can't find|couldn't|could not|missing|"
+                     r"exception|warning|deprecated|initializ|instantiat|serializ|component|gameobject|prefab|"
+                     r"callback|coroutine|shader|texture|buffer|index|argument|parameter|must be|should be|"
+                     r"unable to|already|does not|doesn't exist|is not|loaded|loading|request|response|"
+                     r"http|json|xml|asset|bundle|thread|socket|timeout|unsupported|expected|assert)\b", re.I)
+_RESCUE_MAX = 6000
+
+
+def _rescue_ok(v: str, origin: str) -> bool:
+    """Отсеянная строка всё же похожа на надпись для игрока: английская фраза из двух и более слов без
+    служебных знаков. Одиночные слова не берутся — среди них слишком много имён объектов и ключей."""
+    s = v.strip()
+    if not (4 <= len(s) <= 400) or "\n\n\n" in s or _TECH_RE.search(s) or looks_technical(s):
+        return False
+    # кусок склейки (« TO RESTART», «Blue color (») целиком на экране не бывает — словарю показа он не нужен
+    if v != s or s[-1] in "(['\"/=<{,+" or s[0] in ")]}.,;:":
+        return False
+    words = re.findall(r"[A-Za-z][A-Za-z']*", s)
+    if len(words) < 2 or sum(len(w) >= 3 for w in words) < 1:
+        return False
+    if sum(1 for tok in s.split() if re.search(r"[A-Za-z]", tok)) < 2:
+        return False                    # «unity-foldout», «Non-Repudiation» — одно составное имя
+    if re.search(r"[\\/]\w+[\\/.]|\.\w{2,4}$|\w\.\w|[a-z][A-Z]|\w_\w|^\W*$|%[sd]|\d{4,}|://|--\w", s):
+        return False                      # путь, файл, идентификатор, формат printf, параметр запуска
+    if not looks_spoken(s) or not _english_words(s):
+        return False
+    if origin == "code" and (_LOG_RE.search(s) or not s[:1].isupper() and len(words) > 4):
+        return False
+    return True
+
+
+def rescue(col: _Collector) -> int:
+    """Второй проход по всему встреченному: строка, которую отбор не взял (поле с незнакомым именем,
+    подпись строчными, фраза из кода без точки), но которая читается как английская фраза, идёт в
+    словарь показа. Он меняет только то, что игра выводит на экран этой же строкой, поэтому лишняя
+    запись безвредна, а пропущенная надпись осталась бы английской."""
+    if not col.seen:
+        return 0
+    picked = [(text, origin) for text, origin in col.seen.items()
+              if text not in col.items and len(text) <= MAX_TEXT and _rescue_ok(text, origin)]
+    # «Blue Button 1» … «Blue Button 28», «Hat 3 Up» — длинный нумерованный ряд это имена кнопок и осей
+    # (Rewired, InControl), а не надписи: три «Rank 1/2/3» остаются, ряд из шести и больше — нет
+    series: Dict[str, int] = {}
+    for text, _ in picked:
+        if re.search(r"\d", text):
+            key = re.sub(r"\d+", "#", text)
+            series[key] = series.get(key, 0) + 1
+    n = 0
+    for text, origin in picked:
+        if series.get(re.sub(r"\d+", "#", text), 0) >= 6 or re.search(r"\(\?|\*\*", text):
+            continue
+        col.items[text] = (TextKind.OTHER, origin)
+        n += 1
+        if n >= _RESCUE_MAX:
+            break
+    if n:
+        log.info("Unity: %d строк взято вторым проходом (только в словарь показа)", n)
+    return n

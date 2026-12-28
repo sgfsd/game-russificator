@@ -48,9 +48,12 @@ def abbreviated(source: str, translation: str) -> bool:
     """В подписи обрубки слов с точкой («О пр.», «Сохр. игру»), которых нет в оригинале: так сокращать
     нельзя — длинная надпись читается, обрубок нет. Фразы с точкой в конце не проверяются: в них
     «не так.» — обычное слово, а не обрубок."""
-    if markup.plain_text(source).strip().endswith(('.', '!', '?', '…')):
+    plain = markup.plain_text(source).strip()
+    # Quoted sentences and CJK clauses often end in a full stop after
+    # translation. A short final word is not evidence of UI truncation.
+    if plain.rstrip("」』»”’\"'）)]").rstrip().endswith((".", "!", "?", "…", "。", "！", "？", "、", "，")):
         return False
-    return len(_ABBREV_RE.findall(markup.plain_text(translation))) > len(_ABBREV_RE.findall(markup.plain_text(source)))
+    return len(_ABBREV_RE.findall(markup.plain_text(translation))) > len(_ABBREV_RE.findall(plain))
 
 
 def effective_limit(entry: Entry) -> Optional[int]:

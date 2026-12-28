@@ -35,6 +35,19 @@ _LOOKALIKE = str.maketrans("AaBCcEeHKMOoPpTXxy", "АаВСсЕеНКМОоРрТ
 _MIXED_WORD_RE = re.compile(r"(?<![\w])(?=[\w]*[А-Яа-яЁё])(?=[\w]*[A-Za-z])[A-Za-zА-Яа-яЁё]+(?![\w])")
 
 
+_CYR_CJK_SEAM = re.compile(
+    f"{_CYR_RE.pattern}{CJK_RE.pattern}|{CJK_RE.pattern}{_CYR_RE.pattern}"
+)
+
+
+def new_mixed_script(source: str, translation: str) -> bool:
+    """A new Cyrillic/CJK boundary inside a word, excluding tokens and original inserts."""
+    if not has_cjk(translation) or not _CYR_RE.search(translation):
+        return False
+    src = plain_text(source)
+    return any(match.group() not in src for match in _CYR_CJK_SEAM.finditer(plain_text(translation)))
+
+
 def _letters(text: str) -> int:
     return len(_LETTER_RE.findall(plain_text(text)))
 
@@ -73,6 +86,39 @@ def _salvage_json(translation: str) -> Optional[str]:
     return None
 
 
+def unchanged_action(source: str, translation: str, src_lang: str = "en") -> Optional[str]:
+    """Classify an automatic echo consistently in a new run, memory and an old project.
+
+    A cache may contain both legacy no-op answers and intentional "leave alone"
+    markers for initials. Retry readable content. Keep an unresolved token visible
+    as a skip without claiming a translation or changing the spelling in the game.
+    """
+    if not translation:
+        return None
+    if source != translation:
+        # A change in the casing of a single name can turn it into a technical
+        # CamelCase token. It has no translated text and cannot justify a
+        # retry for lost markup. Never relax the token check on a real phrase.
+        if not (source.isascii() and source.isalpha() and source.lower() == translation.lower()
+                and plain_text(source).strip() and not plain_text(translation).strip()):
+            return None
+    from . import filters, keys, natural
+
+    text = plain_text(source).strip()
+    plan = keys.plan(source)
+    if plan and not keys.to_translate(plan):
+        return None  # explicit control mapping
+    if filters.is_brand(text) or not text:
+        return "skip"
+    if has_cjk(text) or filters.looks_like_sentence(source):
+        return "retry"
+    if (src_lang == "en" and re.search(r"[a-zA-Z]{3,}", text)
+            and not (text.isupper() and len(text) <= 4)
+            and natural.lexicon_set() and natural.english_words(text)):
+        return "retry"
+    return "skip"
+
+
 def check(source: str, translation: str, speaker: Optional[str] = None,
           src_lang: str = "en") -> Tuple[Optional[str], Optional[str]]:
     """(годный перевод или None, причина отказа). Перевод-JSON с одной русской строкой — исправляется.
@@ -96,6 +142,8 @@ def check(source: str, translation: str, speaker: Optional[str] = None,
         return None, "перевод зациклился (одна буква много раз подряд)"
     # японская (китайская) строка вернулась как есть или наполовину; иероглифы в переводе английской
     # строки — мусор модели
+    if new_mixed_script(source, tr):
+        return None, "кирильское слово с посторонними символами CJK"
     src_cjk, left = cjk_letters(plain_text(source)), cjk_letters(plain_text(tr))
     if left and (left >= 0.3 * src_cjk if cjk_text(plain_text(source)) and not with_inserts(source, src_lang)
                  else left > src_cjk):
@@ -139,9 +187,25 @@ def _quote(inner: str) -> Tuple[str, str]:
     return "", ""
 
 
+#: служебный знак игры в самом начале строки: «&Use number keys for [4quick casting].» (Flowers and Deities —
+#: по нему игра разбирает свои коды цвета); переводчик его теряет — в игре вылезали сырые «[1…]»
+_SIGIL_RE = re.compile(r"^([&])( ?)(?=\S)")
+
+
 def fix(source: str, translation: str) -> str:
     """Перевод с краями оригинала: пробелы и переводы строк по краям, маркер варианта выбора,
-    кавычки реплики. Разметка по краям ({i}…{/i}) остаётся как в переводе."""
+    кавычки реплики, служебный знак в начале строки («&…»). Разметка по краям ({i}…{/i}) остаётся
+    как в переводе."""
+    m = _SIGIL_RE.match(source)
+    if m:
+        core = translation.lstrip()
+        if core[:1] == m.group(1):
+            core = core[1:].lstrip()
+        return m.group(0) + _fix(source[m.end():], core)
+    return _fix(source, translation)
+
+
+def _fix(source: str, translation: str) -> str:
     s_lead_ws = source[: len(source) - len(source.lstrip())]
     s_trail_ws = source[len(source.rstrip()):]
     t_lead, t_inner, t_tail = _split(translation.strip())
@@ -161,6 +225,10 @@ def fix(source: str, translation: str) -> str:
     t_q = t_body[len(head):]
 
     q_open, q_close = _quote(s_q)
+    # A quoted name at the start of a longer line is not a quotation around
+    # the entire line. Keep the matching pair the translator actually used.
+    if q_open and not q_close and dict(_QUOTES)[q_open] in s_q[len(q_open):]:
+        q_open = ""
     if q_open:
         core = t_q.strip()
         while core[:1] in _QUOTE_CHARS and core:
@@ -180,6 +248,21 @@ def fix(source: str, translation: str) -> str:
                         else t_q.count(t_open) > t_q.count(t_close))
             if t_open and unpaired:                 # непарная кавычка из соседней реплики
                 t_q = t_q[len(t_open):].lstrip()
+    # Some CJK scripts close a quote in the next line (e.g. Ren'Py extend).
+    # Restore the missing edge inside markup, without duplicating closing quotes.
+    for left, right in (("「", "」"), ("『", "』")):
+        if (s_q.endswith(right) and s_q.count(right) > s_q.count(left)
+                and t_q and t_q[-1] not in _QUOTE_CHARS):
+            t_q += right
+            break
+    # Stage directions can be a single *phrase*. Providers sometimes
+    # keep one delimiter with a space, or drop both. Leave bullets, nested
+    # emphasis, arithmetic and wildcards alone.
+    if (re.fullmatch(r"\*[^\s*](?:[^*\r\n]*[^\s*])?\*", s_q)
+            and any(ch.isalpha() for ch in s_q)):
+        body = t_q.removeprefix("*").removesuffix("*").strip()
+        if body and "*" not in body:
+            t_q = "*" + body + "*"
     inner = s_bul + head + t_q
     out = s_lead_ws + t_lead.lstrip() + inner + t_tail.rstrip() + s_trail_ws
     # строка на китайском или японском: их пунктуация в переводе — русской; каомодзи английской реплики

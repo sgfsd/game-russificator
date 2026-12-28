@@ -44,7 +44,7 @@ from .universal import EntryStatus, TranslationProject
 
 log = logging.getLogger("russificator.package")
 
-FORMAT = 1
+FORMAT = 2  # версия с патчами по распакованным блокам UnityFS
 DATA_DIR = "russificator-data"
 MANIFEST = "package.json"
 TRANSLATIONS = "translations.json"
@@ -175,6 +175,8 @@ def export_package(game_dir: Path, out_dir: Path, credit: bool = True, status: S
         files: List[Dict[str, Any]] = []
         created: List[str] = []
         patches: List[Dict[str, Any]] = []
+        omitted: List[str] = []
+        archive_format = 1
         full: List[Dict[str, Any]] = []
 
         def put(rel: str, src: Optional[Path] = None, content: Optional[bytes] = None) -> None:
@@ -204,12 +206,18 @@ def export_package(game_dir: Path, out_dir: Path, credit: bool = True, status: S
                     continue
                 cur, orig = game_dir / rel, backup.root / rel
                 if not cur.is_file() or not orig.is_file():
+                    if not plan.optional_patches:
+                        raise PackageError(f"Нет оригинала или изменённого файла: {rel}")
+                    omitted.append(rel)
+                    notes.append(f"Файл {rel} недоступен, в архив он не попал.")
                     continue
                 status(f"Патч: {Path(rel).name}", n / max(1, len(modified)))
                 patch_rel = f"patches/{len(patches)}.rud"
                 (data / "patches").mkdir(exist_ok=True)
                 info = make_patch(orig, cur, data / patch_rel)
                 if info is not None:
+                    if info.get("basis"):
+                        archive_format = FORMAT
                     patches.append({"path": rel, "patch": patch_rel, "orig_sha1": info["orig_sha1"],
                                     "orig_size": info["orig_size"], "new_sha1": info["new_sha1"],
                                     "new_size": info["new_size"], "required": not plan.optional_patches})
@@ -220,6 +228,9 @@ def export_package(game_dir: Path, out_dir: Path, credit: bool = True, status: S
                     full.append({"path": rel, "file": file_rel, "orig_sha1": sha1_file(orig),
                                  "orig_size": orig.stat().st_size, "required": not plan.optional_patches})
                 else:
+                    if not plan.optional_patches:
+                        raise PackageError(f"Не удалось включить обязательный файл {rel} в архив.")
+                    omitted.append(rel)
                     notes.append(f"Файл {rel} слишком сильно изменён и велик для архива — у друга он "
                                  "останется оригинальным.")
         for rel, content in plan.replace.items():
@@ -240,7 +251,7 @@ def export_package(game_dir: Path, out_dir: Path, credit: bool = True, status: S
         st = project.stats()
         exe = _game_exe_name(game_dir, project)
         manifest = {
-            "format": FORMAT,
+            "format": archive_format, "omitted_files": omitted,
             "app": branding.APP_NAME, "app_version": russificator.__version__,
             "created": time.strftime("%Y-%m-%d %H:%M"),
             "game": {"title": title, "folder": game_dir.name, "exe": exe, "engine": plugin.engine_id,
@@ -249,12 +260,18 @@ def export_package(game_dir: Path, out_dir: Path, credit: bool = True, status: S
                      (project.meta.get("unity") or {}).get("version") or ""},
             "method": plan.method,
             "translator": translator_title(str(project.meta.get("translator", ""))),
-            "stats": {"total": st["total"], "translated": st["translated"] + st["approved"]},
+            "stats": {"total": st["total"], "translated": len(done),
+                      "failed": st["failed"], "skipped": st["skipped"],
+                      "excluded": project.meta.get("language_excluded", 0),
+                      "unchanged": sum(e.source == e.translation for e in done)},
             "credit": bool(credit),
             "created_paths": created,
             "files": files, "patches": patches, "full": full,
             "notes": plan.notes + notes,
         }
+        if plugin.engine_id == "unity":
+            unity = project.meta.get("unity") or {}
+            manifest["game"].update({k: unity[k] for k in ("backend", "arch") if unity.get(k)})
         (data / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
 
         # --- установщик, «Прочти.txt», лицензии
@@ -491,6 +508,33 @@ class GameCheck:
     engine_title: str = ""
 
 
+def _unity_runtime_problem(pkg: Package, game_dir: Path) -> str:
+    """Apply the same compatibility policy to direct installs and prebuilt loaders.
+
+    A legacy archive may omit backend and architecture. Inspect the target and
+    the actual payload, before removing any existing translation.
+    """
+    if pkg.engine != "unity":
+        return ""
+    roots = {"winhttp.dll", "doorstop_config.ini", "bepinex", ".doorstop_version"}
+    components = (str(item.get("path", "")).replace("\\", "/").split("/", 1)[0].casefold()
+                  for section in ("files", "full", "patches") for item in pkg.info.get(section) or [])
+    if not any(root in roots for root in components):
+        return ""
+    from ..engines.unity import detect, xunity
+    target = detect.inspect(game_dir)
+    if target is None or target.exe is None:
+        return "Нельзя проверить совместимость BepInEx. Выберите папку игры с исполняемым файлом."
+    if reason := xunity.bepinex_blocker(target):
+        return f"Архив с BepInEx не подходит. {reason}"
+    for key, actual in (("arch", target.arch), ("backend", target.backend)):
+        expected = pkg.game.get(key)
+        if expected and expected != actual:
+            return (f"Несовместимый модуль BepInEx. В архиве {expected}, у игры {actual}. "
+                    "Создайте русификатор для этой сборки игры.")
+    return ""
+
+
 def check_game(pkg: Package, game_dir: Path) -> GameCheck:
     """Подходит ли папка: движок тот же, и (желательно) тот же exe."""
     from .plugin_api import EngineNotDetectedError
@@ -508,6 +552,8 @@ def check_game(pkg: Package, game_dir: Path) -> GameCheck:
     if plugin.engine_id != pkg.engine:
         return GameCheck(False, False, f"Это игра на другом движке ({title}), а русификатор сделан для "
                                        f"«{pkg.title}» ({pkg.game.get('engine_title') or pkg.engine}).", title)
+    if reason := _unity_runtime_problem(pkg, game_dir):
+        return GameCheck(False, False, reason, title)
     exe = str(pkg.game.get("exe") or "")
     if exe and not (game_dir / exe).is_file():
         return GameCheck(True, False, f"Не найден {exe} — возможно, это другая игра на том же движке. "
@@ -559,18 +605,22 @@ def install_package(pkg: Package, game_dir: Path, status: StatusFn = _noop) -> D
     game_dir = Path(game_dir).resolve()
     if not game_dir.is_dir():
         raise PackageError("Папка игры не найдена.")
+    if reason := _unity_runtime_problem(pkg, game_dir):
+        raise PackageError(reason)
     if not _writable(game_dir):
         raise PackageError("Нет прав на запись в папку игры. Запустите установщик от имени администратора.",
                            "access")
+    if pkg.info.get("method") != "reinject" and not any(pkg.info.get(k) for k in ("files", "patches", "full")):
+        raise PackageError("В архиве нет файлов для установки.")
     if GameBackup(game_dir).exists:
         status("Удаляю прошлую русификацию…", None)
         restore_backups(game_dir)
     notes: List[str] = []
     try:
         if pkg.info.get("method") == "reinject":
-            translated = _install_reinject(pkg, game_dir, status, notes)
+            counts = _install_reinject(pkg, game_dir, status, notes)
         else:
-            translated = _install_files(pkg, game_dir, status, notes)
+            counts = _install_files(pkg, game_dir, status, notes)
     except PackageError:
         restore_backups(game_dir)
         raise
@@ -588,11 +638,10 @@ def install_package(pkg: Package, game_dir: Path, status: StatusFn = _noop) -> D
                                  "translator": pkg.info.get("translator", "")},
                      "installed": time.strftime("%Y-%m-%d %H:%M"), "method": pkg.info.get("method", "")})
     status("Готово", 1.0)
-    return {"ok": True, "notes": notes, "translated": translated,
-            "total": _count((pkg.info.get("stats") or {}).get("total", 0))}
+    return {"ok": True, "injected": True, "notes": notes, **counts}
 
 
-def _install_files(pkg: Package, game_dir: Path, status: StatusFn, notes: List[str]) -> int:
+def _install_files(pkg: Package, game_dir: Path, status: StatusFn, notes: List[str]) -> Dict[str, Any]:
     from .delta import PatchError, apply_patch, sha1_file
     backup = GameBackup(game_dir)
     files = pkg.info.get("files") or []
@@ -609,8 +658,14 @@ def _install_files(pkg: Package, game_dir: Path, status: StatusFn, notes: List[s
         _check_rel(rel)
         status(f"Копирование: {Path(rel).name}", 0.6 * n / max(1, len(files)))
         backup.copy_new(src_root / rel, game_dir / rel)
+    written = len(files)
     patches = pkg.info.get("patches") or []
-    skipped = 0
+    omitted = pkg.info.get("omitted_files") or []
+    skipped = len(omitted)
+    if omitted:
+        notes.append(f"При создании архива пропущено файлов: {skipped}. " +
+                     ", ".join(str(f) for f in omitted[:3]) + ". Возможны пропуски текста или символов.")
+    mismatched = 0
     for n, p in enumerate(patches):
         rel = p["path"]
         _check_rel(rel)
@@ -626,30 +681,50 @@ def _install_files(pkg: Package, game_dir: Path, status: StatusFn, notes: List[s
             if p.get("required"):
                 raise PackageError(f"Файл {rel}: {reason}. Этот русификатор сделан для другой версии игры.")
             skipped += 1
+            mismatched += 1
             continue
         backup.save_original(target)
         try:
             apply_patch(target, pkg.data / p["patch"], target, check_orig=False)
+            written += 1
         except PatchError as exc:
             if p.get("required"):
                 raise PackageError(f"Файл {rel}: {exc}") from exc
+            notes.append(f"Патч {rel} не применён: {exc}. Возможны пропуски текста или символов.")
             skipped += 1
     for f in pkg.info.get("full") or []:
         rel = f["path"]
         _check_rel(rel)
         _check_rel(f["file"], pkg.data)
         target = game_dir / rel
-        if f.get("orig_sha1") and target.is_file() and sha1_file(target) != f["orig_sha1"]:
+        if f.get("orig_sha1") and (not target.is_file() or sha1_file(target) != f["orig_sha1"]):
             if f.get("required"):
                 raise PackageError(f"Файл {rel} другой версии — этот русификатор сделан для другой версии игры.")
             skipped += 1
+            mismatched += 1
             continue
         backup.copy_new(pkg.data / f["file"], target)
-    if skipped:
-        notes.append(f"Ваша версия игры отличается от той, для которой сделан русификатор: {skipped} файл(ов) "
-                     "оставлены как есть. Текст переведён, но часть шрифтов может выглядеть иначе.")
+        written += 1
+    if not written:
+        raise PackageError("Не удалось установить ни одного файла русификатора.")
+    if mismatched:
+        notes.append(f"Ваша версия игры отличается от той, для которой сделан русификатор. "
+                     f"Пропущено файлов: {mismatched}. Возможны пропуски текста или символов.")
     _strip_launch_settings(game_dir)
-    return _count((pkg.info.get("stats") or {}).get("translated", 0))
+    source = _archive_stats(pkg)
+    if source["source_failed"]:
+        notes.append(f"В исходном проекте не удалось перевести строк: {source['source_failed']}.")
+    # В этом режиме нет извлечения из целевой игры, число совпадений неизвестно.
+    return dict(translated=source["source_translated"] or 0, total=source["source_total"] or 0,
+                matched=None, written=None, written_files=written, skipped_files=skipped,
+                partial=bool(skipped or source["source_failed"]), **source)
+
+
+def _archive_stats(pkg: Package) -> Dict[str, Optional[int]]:
+    stats = pkg.info.get("stats")
+    stats = stats if isinstance(stats, dict) else {}
+    return {"source_" + key: _count(stats[key]) if key in stats else None
+            for key in ("total", "translated", "failed", "skipped", "excluded", "unchanged")}
 
 
 def _count(value) -> int:
@@ -687,7 +762,7 @@ def _strip_launch_settings(game_dir: Path) -> None:
         cfg.write_text("\n".join(keep) + "\n", encoding="utf-8")
 
 
-def _install_reinject(pkg: Package, game_dir: Path, status: StatusFn, notes: List[str]) -> int:
+def _install_reinject(pkg: Package, game_dir: Path, status: StatusFn, notes: List[str]) -> Dict[str, Any]:
     """Извлечь текст из копии игры и внедрить перевод из архива (тем же кодом, что в программе)."""
     from ..fonts.library import ensure_font
     from .registry import detect_engine
@@ -702,40 +777,68 @@ def _install_reinject(pkg: Package, game_dir: Path, status: StatusFn, notes: Lis
         if pkg.info.get("credit"):
             project.meta["credit"] = branding.CREDIT
         status("Чтение текста игры…", 0.1)
+        rows = pkg.translations()
+        plugin.seed_live(work, rows)
         prepared = plugin.pre_extract(game_dir, project)
         effective = Path(prepared) if prepared else game_dir
-        plugin.extract(effective, project)
+        extraction = plugin.extract(effective, project)
+        project.warnings.extend(extraction.warnings)
         status("Подстановка перевода…", 0.4)
-        n = apply_translations(project, pkg.translations())
+        n = apply_translations(project, rows)
         if not n:
             raise PackageError("Ни одна строка перевода не подошла к этой игре — похоже, это другая игра.")
         status("Внедрение перевода…", 0.55)
         plugin.inject(effective, project)
+        written = project.meta.get("injected")
+        if written == 0:
+            raise PackageError("Совпадения найдены, но движок не записал ни одной строки перевода.")
         status("Шрифт с кириллицей…", 0.85)
         plugin.install_font(effective, project, ensure_font())
         for f in pkg.info.get("files") or []:          # дополнительные файлы движка, если есть
             _check_rel(f["path"])
             project.backup.copy_new(pkg.data / "files" / f["path"], game_dir / f["path"])
-        total = len([e for e in project.entries if e.status != EntryStatus.SKIPPED])
-        if total and n < total:
-            notes.append(f"Переведено {n} из {total} строк: остальные строки в вашей версии игры новые "
-                         "или изменились — они останутся на английском.")
-        notes += [w for w in project.warnings if "шрифт" in w.lower()][:2]
-        return n
+        # An export is a filtered project. A fresh extraction can include
+        # other languages, protected labels and new or repeated text.
+        total = len(project.entries)
+        unchanged = sum(e.source == e.translation for e in project.entries
+                        if e.translation and e.status in (EntryStatus.TRANSLATED, EntryStatus.APPROVED))
+        if n < total:
+            notes.append(f"С архивом совпало {n} из {total} записей игры. "
+                         "На остальные строки перевод из архива не наложен.")
+        if unchanged:
+            notes.append(f"Совпадений без изменения текста: {unchanged}.")
+        notes.extend(dict.fromkeys(project.warnings))
+        source = _archive_stats(pkg)
+        if source["source_failed"]:
+            notes.append(f"В исходном проекте не удалось перевести строк: {source['source_failed']}.")
+        # Keep 'translated' as the legacy alias for matched entries. Engine
+        # writes may include shared runtime keys and are not display coverage.
+        return dict(total=total, translated=n, matched=n, unchanged=unchanged, changed=n - unchanged,
+                    unmatched=total - n, written=written, partial=bool(n < total or source["source_failed"]), **source)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
 def apply_translations(project: TranslationProject, rows: List[Dict[str, str]]) -> int:
     """Подставить переводы из архива: сначала по адресу и тексту строки, потом просто по тексту."""
-    by_key: Dict[Tuple[str, str], Dict[str, str]] = {}
-    by_src: Dict[str, Dict[str, str]] = {}
-    for r in rows:
-        by_key[(r.get("k", ""), r.get("s", ""))] = r
-        by_src.setdefault(r.get("s", ""), r)
+    # None means conflicting translations. Never fall back to the first
+    # unrelated meaning when a game has moved or reused a key.
+    by_key: Dict[Tuple[str, str], Optional[Dict[str, str]]] = {}
+    by_src: Dict[str, Optional[Dict[str, str]]] = {}
+    for row in rows:
+        source = row.get("s", "")
+        if not source or not row.get("t"):
+            continue
+        for index, key in ((by_key, (row.get("k", ""), source)), (by_src, source)):
+            existing = index.setdefault(key, row)
+            if existing is not None and existing.get("t") != row["t"]:
+                index[key] = None
     n = 0
     for e in project.entries:
-        r = by_key.get((e.target_key, e.source)) or by_src.get(e.source)
+        key = (e.target_key, e.source)
+        if key not in by_key and (older := e.previous_layout()):
+            key = (e.target_key, older)
+        r = by_key.get(key, by_src.get(e.source))
         if r is None or not r.get("t"):
             continue
         e.translation = r["t"]

@@ -33,7 +33,9 @@ _EMAIL_RE = re.compile(r"^[\w.+-]+@[\w-]+\.[\w.]+$")
 _PATH_RE = re.compile(r"^[\w\-. ]*[\\/][\w\-. \\/]*$")
 _FILE_RE = re.compile(r"^[\w\-. /\\]+\.[A-Za-z0-9]{1,5}$")
 _IDENT_RE = re.compile(r"^[A-Za-z_][\w.:\-/]*$")
-_HEX_RE = re.compile(r"^(?:0x)?[0-9a-fA-F\-]{6,}$")
+#: шестнадцатеричное число или цвет (#rgb, #rgba, #rrggbb, #rrggbbaa): «#ffffff» из одних букв a–f
+#: проходил как слово, и перевод «#фффффф» в теге {color=…} ронял Ren'Py
+_HEX_RE = re.compile(r"^(?:0x|#)?[0-9a-fA-F\-]{6,}$|^#[0-9a-fA-F]{3,4}$")
 _CAMEL_RE = re.compile(r"[a-z][A-Z]")
 _BRACE_TAG_RE = re.compile(r"\{[^{}\n]*\}")
 _CODE_RE = re.compile(r"[;{}]\s*$|^\s*(?:function|var|let|const|return|if|for|while|class|def|import|public|private)\b"
@@ -71,6 +73,13 @@ def _measurement(s: str) -> bool:
         return False
     words = re.findall(r"[A-Za-z]+", s)
     return bool(words) and all(w.lower() in _UNITS for w in words)
+
+
+def _keyword_sentence(text: str) -> bool:
+    """A lowercase keyword alone does not make a complete spoken sentence code."""
+    return (bool(re.fullmatch(r"[a-zA-Z][a-zA-Z ,'\u2019\u2014\u2013.!?\-]*[.!?]", text))
+            and len(re.findall(r"\b[A-Za-z]{2,}\b", text)) >= 4
+            and not re.search(r"[a-z][A-Z]|\w\.\w", text))
 
 
 def looks_translatable(text: str, strict: bool = False) -> bool:
@@ -122,7 +131,8 @@ def looks_translatable(text: str, strict: bool = False) -> bool:
         # вставки String.Format («Level {0}») — не фигурные скобки кода
         m = _CODE_RE.search(re.sub(r"\{\d+(?:,-?\d+)?(?::[^{}]*)?\}", "0", s))
         # «;» в конце пункта списка описаний («Lifespan +20 years after cultivation;») — не код
-        if m and not (m.group(0).strip() == ";" and len(re.findall(r"[A-Za-z]{2,}", p)) >= 4):
+        if (m and not (m.group(0).strip() == ";" and len(re.findall(r"[A-Za-z]{2,}", p)) >= 4)
+                and not (m.start() == 0 and m.group(0).isalpha() and _keyword_sentence(s))):
             return False
         letters = sum(ch.isalpha() for ch in p)
         if letters < max(2, len(p.strip()) * 0.4):
@@ -165,10 +175,44 @@ _CODEPOINT_RE = re.compile(r"\bU\+[0-9A-Fa-f]{4,6}\b")
 
 def looks_technical(text: str) -> bool:
     """Журналы, пути, команды и коды символов, которые игра показывает «как есть» (терминал хакера и т.п.)
-    или не показывает вовсе (справочник Unicode разработчиков)."""
+    или не показывает вовсе (справочник Unicode разработчиков), и перечни идентификаторов."""
     s = (text or "").strip()
     return bool(_SYSLOG_RE.match(s) or _UNIX_PATH_RE.search(s) or _SHELL_RE.search(s) or _CODEPOINT_RE.search(s)
-                or _WIN_PATH_RE.search(s))
+                or _WIN_PATH_RE.search(s) or folder_path(s) or identifier_list(s))
+
+
+#: путь к папке: «Color Gradient Presets/», «Fonts & Materials/», «UI/Panels/» (не смайлик «\o/»)
+_FOLDER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z_]/\s*$")
+
+
+def folder_path(text: str) -> bool:
+    """Строка, которая кончается косой чертой после слова, — путь к папке (Resources.Load ищет по нему ассеты).
+    Показываемый текст так не кончается. Настоящая игра на IL2CPP (Mortar Mortar): у объекта настроек
+    TextMeshPro не прочиталась структура, имя поля «...Path» было не видно, и путь «Color Gradient Presets/»
+    ушёл в перевод прямо в байтах ассета."""
+    s = (text or "").strip()
+    return 0 < len(s) <= 120 and "\n" not in s and bool(_FOLDER_RE.search(s))
+
+
+_LIST_SPLIT_RE = re.compile(r"\s*[,;|]\s*")
+_LIST_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: фамилии с заглавной внутри — не идентификаторы: «McDonald», «MacLeod», «DeVito»
+_SURNAME_RE = re.compile(r"(?:Mc|Mac|De|Di|La|Le|Van|Von)[A-Z][a-z]+")
+
+
+def identifier_list(text: str) -> bool:
+    """Перечень идентификаторов через запятую, «;» или «|»: «MainAttack, Fury, HealBan», «sword_01;shield_02».
+    Это настройка скрипта (какие способности разрешены, какие предметы нужны) — код игры делит строку и ищет
+    каждую часть. HARMA: строка ушла в перевод как фраза («MainAttack, Ярость, HealBan»), способность «Ярость»
+    не нашлась, и игра повисла на загрузке. Обычный перечень слов («Red, Green, Blue») — текст: в нём нет
+    ни одного идентификатора (camelCase, «_», буквы с цифрами)."""
+    parts = _LIST_SPLIT_RE.split((text or "").strip())
+    if len(parts) < 2 or not all(_LIST_TOKEN_RE.fullmatch(p) for p in parts):
+        return False
+    coded = sum(1 for p in parts
+                if "_" in p or re.search(r"[A-Za-z]\d", p)
+                or (_CAMEL_RE.search(p) and not _SURNAME_RE.fullmatch(p) and not plain_compound(p)))
+    return coded >= 1 and (coded >= 2 or len(parts) >= 3)
 
 
 def looks_spoken(text: str) -> bool:

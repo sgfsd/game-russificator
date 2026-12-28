@@ -109,9 +109,12 @@ def harvest(game_root: Path, work_dir: Path) -> int:
 def worth_translating(text: str, translation: str = "") -> bool:
     """Строку, найденную во время игры, стоит включить в словарь: это текст для игрока (живой перевод
     не вернул её как есть — имя, код, журнал, название площадки)."""
+    from ...translation.markup import is_cyrillic
     s = text.strip()
+    # русский текст из данных игры, который XUnity по ошибке отправил «переводить» (в нём латиница) —
+    # не пропуск поиска, а уже перевод
     return (bool(s) and len(s) <= xunity.MAX_CHARS and translation.strip() != s and looks_translatable(s)
-            and not looks_technical(s) and not is_brand(s))
+            and not looks_technical(s) and not is_brand(s) and not is_cyrillic(s))
 
 
 def missed(game_root: Path, work_dir: Path) -> Dict[str, str]:

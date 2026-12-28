@@ -32,7 +32,17 @@ def live_count(game: Path) -> int:
 #: все поля состояния — status() отдаёт их всегда, чтобы обновление записи игры (здесь и в окне)
 #: затирало прежние значения, а не оставляло, например, «перевод слетел» после отката
 _NOT_RUSSIFIED: Dict[str, Any] = {"russified": False, "intact": None, "broken": 0, "from_package": False,
-                                  "translator": "", "date": "", "translated": None, "total": None, "live": 0}
+                                  "translator": "", "date": "", "translated": None, "total": None, "live": 0,
+                                  "interrupted": False, "safe_mode": False}
+
+
+def safe_mode(game: Path) -> bool:
+    """Включён ли у игры «Безопасный режим» (запоминается в папке проекта, см. pipeline.remember_safe_mode)."""
+    from ..core.pipeline import SAFE_MODE_FILE, project_dir
+    try:
+        return (project_dir(Path(game)) / SAFE_MODE_FILE).is_file()
+    except OSError:
+        return False
 
 
 def status(game: Path) -> Dict[str, Any]:
@@ -44,12 +54,18 @@ def status(game: Path) -> Dict[str, Any]:
     ok, broken = b.check()
     info = b.info or {}
     pkg = info.get("package") or {}
+    # внедрение прервано (программу закрыли посреди него): «не цела» — кнопка «Дописать перевод»
+    # поставит его заново из готовых строк
+    if b.pending:
+        ok = False
     return {
         "russified": True, "intact": ok, "broken": len(broken), "from_package": bool(pkg),
+        "interrupted": b.pending,
         "translator": pkg.get("translator") if pkg else translator_title(str(info.get("translator", ""))),
         "date": info.get("date") or info.get("installed") or "",
         "translated": info.get("translated"), "total": info.get("total"),
         "live": live_count(Path(game)),
+        "safe_mode": safe_mode(Path(game)),
     }
 
 

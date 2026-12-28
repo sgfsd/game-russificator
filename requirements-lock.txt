@@ -6,6 +6,7 @@ clr_loader==0.3.1
 ctranslate2==4.8.2
 sentencepiece==0.2.2
 UnityPy==1.25.3
+lz4==4.4.5
 TypeTreeGeneratorAPI==0.0.10
 numpy==2.5.3
 Pillow==12.3.0

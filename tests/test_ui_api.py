@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -136,11 +137,14 @@ def _unity(root: Path) -> Path:
     return root
 
 
-def test_library_status_is_read_from_disk_not_cache(api, tmp_path):
+def test_library_status_is_read_from_disk_not_cache(api, tmp_path, monkeypatch):
     """«На русском» из кэша не держится: игру переустановили/откатили в обход программы — список
     показывает правду; папки, которой больше нет, в списке нет."""
     import shutil
+    from russificator import library
     from russificator.core.backup import GameBackup
+    monkeypatch.setattr(library, "SOURCES", [])               # только свои игры — не Steam этого ПК
+    monkeypatch.setattr(library, "linux_folders", lambda: [])
     game = _unity(tmp_path / "Steam" / "Crawl")
     gone = _unity(tmp_path / "Steam" / "Gone")
     api.library_add(str(game))
@@ -150,6 +154,8 @@ def test_library_status_is_read_from_disk_not_cache(api, tmp_path):
     b.snapshot({"translator": "machine"})
     api._library.refresh_status(str(game))
     assert next(g for g in api.library()["games"] if g["title"] == "Crawl")["russified"] is True
+    if api._library._thread is not None:                  # поиск игр в фоне не должен застать папку удалённой
+        api._library._thread.join(30)
     shutil.rmtree(game)                                   # «переустановили» игру — бэкапа больше нет
     _unity(game)
     shutil.rmtree(gone)
@@ -163,7 +169,8 @@ def test_library_hidden_games_can_be_returned(api, tmp_path):
     добавленная вручную (раньше её папку приходилось искать заново)."""
     game = _unity(tmp_path / "Games" / "Manual")
     api.library_add(str(game))
-    api.library_hide(str(game).upper())                   # путь в другом регистре — та же папка
+    # в Windows путь в другом регистре — та же папка (в Linux регистр в путях различается)
+    api.library_hide(str(game).upper() if sys.platform == "win32" else str(game))
     g = api.library()["games"][0]
     assert g["hidden"] is True and api._cfg["library_manual"]
     api.library_unhide(str(game))
@@ -254,3 +261,49 @@ def test_without_webview2_program_explains_instead_of_dead_window(tmp_path, monk
     monkeypatch.setattr(ui, "_web_engine", lambda: "mshtml")
     assert ui.run([]) == 1
     assert shown and "WebView2" in shown[0][1] and "Internet Explorer" in shown[0][1]
+
+
+def _ui_sources_hash(fe: Path) -> str:
+    """Тот же отпечаток исходников интерфейса, что пишет сборка (frontend/vite.config.ts)."""
+    import hashlib
+    files = [p for p in (fe / "src").rglob("*") if p.is_file()]
+    files += [fe / n for n in ("index.html", "package-lock.json", "vite.config.ts")]
+    h = hashlib.sha1()
+    for p in sorted(files, key=lambda x: x.relative_to(fe).as_posix()):
+        h.update((p.relative_to(fe).as_posix() + "\n").encode("utf-8"))
+        h.update(p.read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def test_built_ui_is_complete():
+    """Окно открывает собранный интерфейс: всё, на что ссылается index.html, лежит рядом."""
+    import re
+    from russificator.ui import app
+    html = (app.WEB / "index.html").read_text(encoding="utf-8")
+    refs = re.findall(r'(?:src|href)="\./([^"]+)"', html)
+    assert any(r.endswith(".js") for r in refs) and any(r.endswith(".css") for r in refs)
+    assert all((app.WEB / r).is_file() for r in refs)
+
+
+def test_built_ui_matches_sources():
+    """Интерфейс поменяли в frontend/, а собрать забыли — в релиз ушла бы прошлая сборка."""
+    import json
+    from russificator.ui import app
+    fe = Path(__file__).resolve().parents[1] / "frontend"
+    if not (fe / "src").is_dir():
+        pytest.skip("нет исходников интерфейса")
+    info = json.loads((app.WEB / "build-info.json").read_text(encoding="utf-8"))
+    assert info["sources"] == _ui_sources_hash(fe), \
+        "интерфейс изменён, но не пересобран: npm --prefix frontend run build"
+
+
+def test_web_mimetypes_survive_bad_registry():
+    """Интерфейс грузится модулями: если реестр Windows называет .js «text/plain», WebView2 его не
+    выполнит — окно было бы пустым. Программа задаёт типы сама."""
+    import mimetypes
+    from russificator.ui import app
+    mimetypes.add_type("text/plain", ".js")              # как после «кривого» редактора
+    app._web_mimetypes()
+    assert mimetypes.guess_type("index-abc.js")[0] == "text/javascript"
+    assert mimetypes.guess_type("font.woff2")[0] == "font/woff2"

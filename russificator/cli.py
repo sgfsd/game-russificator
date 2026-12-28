@@ -31,6 +31,9 @@ def _add_translator_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mode", choices=["machine", "local", "cloud"], default="machine",
                    help="machine — машинный офлайн (слабые ПК); local — нейросеть на ПК; "
                         "cloud — облачная нейросеть по ключу")
+    p.add_argument("--machine-model", default="", choices=["", "hymt2-1.8b", "opus"],
+                   help="переводчик для --mode machine: hymt2-1.8b (Hy-MT2, 33 языка) или opus (OPUS-MT, только "
+                        "английский); по умолчанию — скачанный, а на новом ПК Hy-MT2")
     p.add_argument("--local-model", default="", choices=[""] + [x.id for x in PRESETS],
                    help="модель для --mode local (по умолчанию подбирается по железу)")
     p.add_argument("--local-gguf", default="", help="свой .gguf-файл для --mode local")
@@ -224,6 +227,7 @@ def _run(args) -> int:
     from russificator.core.pipeline import Pipeline, PipelineOptions
     from russificator.translation import TranslatorError
     options = {
+        "machine_model": args.machine_model,
         "local_model": args.local_model, "local_gpu": not args.cpu, "local_custom_model": args.local_gguf,
         "cloud_provider": args.provider, "api_key": args.api_key, "cloud_base_url": args.base_url,
         "cloud_model": args.model, "cloud_parallel": args.parallel,

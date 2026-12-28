@@ -28,14 +28,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .. import paths
+from .. import net, paths
 from .backup import GameBackup
 from .plugin_api import EngineNotDetectedError, EnginePlugin
 from .registry import detect_engine
 from .universal import TranslationProject
 from ..translation.base import Translator, TranslatorError
 from ..translation.memory import TranslationMemory
-from ..translation.service import TranslationCancelled, TranslationService
+from ..translation.service import TranslationCancelled, TranslationService, memory_key
 
 log = logging.getLogger("russificator")
 
@@ -59,6 +59,9 @@ class PipelineOptions:
     #: взять готовые переводы прошлого прохода, даже если способ перевода другой
     #: («Переустановить» после обновления игры: переводятся только новые строки)
     reuse_translations: bool = False
+    #: безопасный режим: перевод только на экране (словарь показа), файлы данных игры — почти без правок.
+    #: Для игры, которая после русификации перестала работать. None — как в прошлый раз для этой игры
+    safe_mode: Optional[bool] = None
 
 
 @dataclass
@@ -77,16 +80,21 @@ class PipelineResult:
     success: bool = False
     cancelled: bool = False
     injected: bool = False
+    static_strings: Optional[int] = None  # только прямое внедрение Unity без загрузчика
     live: bool = False            # можно включить «живой» перевод (Unity)
     game_exe: str = ""
+    #: Linux и Steam Deck: что вписать в «Параметры запуска» игры в Steam (BepInEx под Proton)
+    launch_options: str = ""
     #: что нашлось в игре (:func:`found_summary`): строки, уникальные, слова, файлы, типы текста
     found: Dict[str, Any] = field(default_factory=dict)
+    pending_lines: int = 0  # ещё не обработаны при отмене или прерывании
 
     def summary(self) -> str:
         lines = [f"Движок: {self.engine_title}" + (f" ({self.detection_details})" if self.detection_details else "")]
         if self.total_lines:
             lines.append(f"Строк: всего {self.total_lines}, переведено {self.translated_lines}, "
-                         f"не переведено {self.failed_lines}, пропущено {self.skipped_lines}")
+                         f"ошибок {self.failed_lines}, пропущено {self.skipped_lines}, "
+                         f"в ожидании {self.pending_lines}")
         if self.errors:
             lines.append("Ошибки:")
             lines += [f"  - {e}" for e in self.errors]
@@ -99,7 +107,10 @@ class PipelineResult:
         if self.cancelled:
             lines.append("Остановлено. Прогресс сохранён — при следующем запуске перевод продолжится.")
         elif self.success:
-            lines.append("Готово: игра русифицирована, можно запускать.")
+            if self.static_strings is not None:
+                lines.append(f"В файлы игры записано строк: {self.static_strings}. Загрузчик не установлен.")
+            else:
+                lines.append("Перевод установлен, можно запускать игру.")
         return "\n".join(lines)
 
 
@@ -183,6 +194,33 @@ def pick_samples(entries, src: str, count: int = 20, offset: int = 0) -> list:
     return spread(phrases, count - n_labels) + spread(labels, count - min(len(phrases), count - n_labels))
 
 
+#: отметка в папке проекта: для игры выбран безопасный режим
+SAFE_MODE_FILE = "safe_mode"
+
+
+def _previous_safe_mode(work_dir: Path) -> bool:
+    """Безопасный режим, выбранный для этой игры раньше: «Переустановить» после обновления его не сбрасывает."""
+    return (Path(work_dir) / SAFE_MODE_FILE).is_file()
+
+
+def remember_safe_mode(work_dir: Path, on: bool) -> None:
+    f = Path(work_dir) / SAFE_MODE_FILE
+    try:
+        if on:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("1", encoding="utf-8")
+        elif f.is_file():
+            f.unlink()
+    except OSError as exc:
+        log.warning("Отметка безопасного режима не сохранена: %s", exc)
+
+
+#: подсказка после русификации, которая правила файлы данных игры
+SAFE_MODE_TIP = ("Если после русификации игра ведёт себя странно (не грузится уровень, не открывается дверь, "
+                 "пропали кнопки или пункты меню) — в «Мои игры» откройте игру и нажмите «Безопасный режим»: "
+                 "перевод останется на экране, а данные игры, по которым она что-то ищет, — английскими.")
+
+
 class _NothingToTranslate(Exception):
     """Заранее переводить нечего (движок переводит в рантайме)."""
 
@@ -244,7 +282,8 @@ class Pipeline:
 
         # 2. вернуть оригиналы, если игру уже русифицировали
         self.stage("prepare")
-        if GameBackup(game_dir).exists:
+        previous = GameBackup(game_dir)
+        if previous.exists or previous.pending or previous.manifest_path.exists():
             from .restore import restore_backups
             try:   # найденное во время игры — в проект: откат удалит его вместе с файлами русификатора
                 n = plugin.harvest_live(game_dir, work_dir)
@@ -253,9 +292,21 @@ class Pipeline:
             except Exception as exc:  # noqa: BLE001
                 log.warning("найденное во время игры не сохранено: %s", exc)
             self.info("Игра уже русифицирована — возвращаю оригинальные файлы перед новым проходом")
-            restore_backups(game_dir)
+            try:
+                restore_backups(game_dir)
+            except OSError as exc:
+                result.errors.append(f"Не удалось вернуть оригиналы перед переводом: {exc}")
+                return result
         project = TranslationProject(game_dir, plugin.engine_id, work_dir)
         project.backup = GameBackup(game_dir)
+        safe = self.options.safe_mode
+        if safe is None:
+            safe = _previous_safe_mode(work_dir)
+        else:
+            remember_safe_mode(work_dir, safe)
+        if safe:
+            project.meta["safe_mode"] = True
+            self.info("Безопасный режим: перевод — только на экране, данные игры почти не меняются")
         try:
             prepared = plugin.pre_extract(game_dir, project)
         except Exception as exc:  # noqa: BLE001
@@ -272,7 +323,7 @@ class Pipeline:
         except Exception as exc:  # noqa: BLE001
             log.exception("Извлечение упало")
             result.errors.append(f"Не удалось извлечь текст из игры: {exc}")
-            return self._finish(result, project, plugin)
+            return self._finish(result, project, plugin, save=False)
         project.warnings.extend(extraction.warnings)
         result.game_title = str(project.meta.get("game_title") or game_dir.name)
         if not project.entries and not plugin.runtime_translation:
@@ -280,28 +331,28 @@ class Pipeline:
             result.warnings.extend(project.warnings)
             return self._finish(result, project, plugin, save=False)
         self._source_language(project)
+        self._translator_for_language(project.meta.get("source_lang") or "en")
         result.found = found_summary(project)
         self.info(f"Найдено строк: {len(project.entries)}")
         self.info(describe_found(result.found))
-        self._merge_previous(project, work_dir)
-        project.save()
-
-        # 4-5. перевод
+        # Compare the loaded model, not a provisional cache ID. Keep the
+        # previous project intact if extraction or model preparation fails.
         memory = None
+        checkpointed = False
         try:
+            src = project.meta.get("source_lang") or "en"
+            if project.entries:
+                self._prepare_translator(src)
+            self._merge_previous(project, work_dir)
+            try:
+                project.save()
+            except (OSError, MemoryError) as exc:
+                detail = "не хватает оперативной памяти" if isinstance(exc, MemoryError) else str(exc)
+                result.errors.append(f"Не удалось сохранить проект до перевода. Причина — {detail}.")
+                return self._finish(result, project, plugin, save=False)
+            checkpointed = True
             if not project.entries:
                 raise _NothingToTranslate()
-            self.stage("translator")
-            src = project.meta.get("source_lang") or "en"
-            if not self.translator.supports(src):
-                from ..translation import lang
-                raise TranslatorError(
-                    f"Игра на {lang.name(src, 3)} языке, а {self.translator.title.lower()} — только с "
-                    "английского. Выберите нейросеть — облачную (DeepSeek и другие) или на вашем ПК: она "
-                    f"переводит и с {lang.name(src, 2)}.")
-            self.translator.source_lang = src
-            self.translator.prepare(lambda msg, frac=None: self.emit(type="status", message=msg, fraction=frac),
-                                    self.cancel)
             if self.options.use_memory:
                 try:
                     memory = TranslationMemory(paths.cache_dir() / "translations.db")
@@ -315,9 +366,8 @@ class Pipeline:
             result.from_memory = stats.from_memory
             if stats.failed:
                 project.warnings.append(
-                    f"Не удалось перевести {stats.failed} строк даже повторно — в игре они останутся "
-                    "на английском. Запустите русификацию ещё раз (переведутся только они) или скачайте "
-                    "машинный переводчик — он подстрахует. Примеры: "
+                    f"После повторной попытки осталось непереведённых строк: {stats.failed}. "
+                    "Они останутся на исходном языке. Примеры: "
                     + "; ".join(f"«{s}»" for s in stats.failed_examples[:5]))
             if stats.shortened:
                 project.warnings.append(f"{stats.shortened} строк длиннее места в интерфейсе — сокращены.")
@@ -325,17 +375,21 @@ class Pipeline:
             pass  # движок переводит в рантайме — сразу внедряем
         except TranslationCancelled:
             result.cancelled = True
-            return self._finish(result, project, plugin)
+            return self._finish(result, project, plugin, save=checkpointed)
         except TranslatorError as exc:
             result.errors.append(str(exc))
-            return self._finish(result, project, plugin)
+            return self._finish(result, project, plugin, save=checkpointed)
         except Exception as exc:  # noqa: BLE001
             if exc.__class__.__name__ == "Cancelled":
                 result.cancelled = True
             else:
                 log.exception("Перевод упал")
-                result.errors.append(f"Перевод прерван ошибкой: {exc}")
-            return self._finish(result, project, plugin)
+                if isinstance(exc, MemoryError):
+                    result.errors.append("Недостаточно оперативной памяти для перевода. "
+                                         "Закройте лишние приложения и повторите запуск.")
+                else:
+                    result.errors.append(f"Перевод прерван ошибкой: {str(exc) or type(exc).__name__}")
+            return self._finish(result, project, plugin, save=checkpointed)
         finally:
             try:
                 self.translator.close()
@@ -347,13 +401,31 @@ class Pipeline:
         # 6. внедрение
         self.stage("inject")
         try:
+            # до снимка в конце русификация «не закончена»: закрыли программу посреди внедрения — «Мои игры»
+            # не скажут «Игра на русском», а предложат дописать перевод
+            if project.backup is not None:
+                project.backup.begin()
+        except Exception as exc:  # noqa: BLE001
+            project.errors.append(f"Не удалось начать резервирование файлов игры: {exc}")
+            return self._finish(result, project, plugin)
+        try:
             plugin.inject(effective_dir, project)
             result.injected = True
         except Exception as exc:  # noqa: BLE001
-            log.exception("Внедрение перевода упало")
-            project.errors.append(f"Внедрение перевода не удалось: {exc}. Игра возвращена к оригиналу.")
+            if isinstance(exc, (net.Cancelled, TranslationCancelled)):
+                result.cancelled = True
+            else:
+                log.exception("Внедрение перевода упало")
+                project.errors.append(f"Внедрение перевода не удалось: {exc}")
             from .restore import restore_backups
-            restore_backups(game_dir)
+            try:
+                _, notes = restore_backups(game_dir)
+                for message in notes:
+                    self.info(message)
+            except Exception as restore_error:  # noqa: BLE001
+                log.exception("Откат не завершён")
+                project.errors.append(f"Откат не завершён: {restore_error}. Проверьте резервную копию игры.")
+                result.cancelled = False
             return self._finish(result, project, plugin)
 
         # 7. шрифт
@@ -365,7 +437,7 @@ class Pipeline:
                                      "date": time.strftime("%Y-%m-%d %H:%M"),
                                      "translated": st["translated"] + st["approved"], "total": st["total"]})
         except Exception as exc:  # noqa: BLE001
-            log.warning("Снимок состояния не записан: %s", exc)
+            project.errors.append(f"Не удалось завершить запись манифеста резервной копии: {exc}")
         return self._finish(result, project, plugin)
 
     # ---------- пробный перевод ----------
@@ -404,26 +476,24 @@ class Pipeline:
             self._source_language(project)
         try:
             src = project.meta.get("source_lang") or lang.detect(e.source for e in project.entries)
+            self._translator_for_language(src)
             found = describe_found(found_summary(project))
             samples = pick_samples(project.entries, src, count, offset)
             if not samples:
                 raise TranslatorError("В игре не нашлось текста для пробного перевода.")
-            self.stage("translator")
-            if not self.translator.supports(src):
-                raise TranslatorError(f"Игра на {lang.name(src, 3)} языке, а {self.translator.title.lower()} — "
-                                      "только с английского. Выберите нейросеть.")
-            self.translator.source_lang = src
-            self.translator.prepare(lambda msg, frac=None: self.emit(type="status", message=msg, fraction=frac),
-                                    self.cancel)
+            self._prepare_translator(src)
             self.stage("translate")
-            done: Dict[str, str] = {}
+            glossary = {**project.glossary, **project.forced_glossary}
+            context = getattr(self.translator, "term_context", None)
+            forced = {e.id: value for e in samples if (value := project.forced_glossary.get(e.source.strip()))}
+            todo = [e for e in samples if e.id not in forced]
+            done = dict(forced)
             step = max(1, self.translator.max_batch_items)
-            for i in range(0, len(samples), step):
+            for i in range(0, len(todo), step):
                 if self.cancel.is_set():
                     break
-                self.emit(type="progress", done=i, total=len(samples), message=f"Пробный перевод: {i} из "
-                                                                                f"{len(samples)}")
-                done.update(self.translator.translate(samples[i:i + step], dict(project.glossary)) or {})
+                self.emit(type="progress", done=i, total=len(todo), message=f"Пробный перевод: {i} из {len(todo)}")
+                done.update(self.translator.translate(todo[i:i + step], dict(glossary)) or {})
             pairs, keep = [], {}
             for e in samples:
                 tr = done.get(e.id)
@@ -431,11 +501,15 @@ class Pipeline:
                 if tr:
                     tr = markup.normalize_layout(e.source, tr)
                     tr, why = edges.check(e.source, tr, e.speaker, src)
+                    if tr and e.id not in forced and edges.unchanged_action(e.source, tr, src):
+                        tr, why = None, "ответ совпадает с оригиналом"
                     if tr and not markup.same_markup(e.source, tr):
                         tr, why = None, "потеряна разметка"
                     if tr:
                         tr = edges.fix(e.source, tr)
-                        keep[(e.source, e.speaker if self.translator.context_aware else None)] = tr
+                        if e.id not in forced:
+                            stamp = context(e.source, glossary) if context else ""
+                            keep[memory_key(self.translator, e, stamp)] = tr
                 pairs.append({"source": e.source, "translation": tr or "", "problem": "" if tr else
                               (why or "переводчик не ответил"), "kind": getattr(e.kind, "value", str(e.kind))})
             self._remember(keep)
@@ -468,19 +542,55 @@ class Pipeline:
 
     # ---------- помощники ----------
 
+    def _prepare_translator(self, src: str) -> None:
+        self.stage("translator")
+        if not self.translator.supports(src):
+            from ..translation import lang
+            raise TranslatorError(
+                f"Игра на {lang.name(src, 3)} языке, а {self.translator.title.lower()} — только с "
+                "английского. Выберите нейросеть — облачную (DeepSeek и другие) или на вашем ПК: она "
+                f"переводит и с {lang.name(src, 2)}.")
+        self.translator.source_lang = src
+        self.translator.for_batch()
+        self.translator.prepare(lambda msg, frac=None: self.emit(type="status", message=msg, fraction=frac),
+                                self.cancel)
+
     def _source_language(self, project: TranslationProject) -> None:
         """Язык оригинала (``translation.lang``). Строки другого письма — другие языки игры (китайская
         локализация рядом с английской, «日本語» в выборе языка), а не её текст: в перевод они не идут."""
         from ..translation import lang
-        src = lang.detect(e.source for e in project.entries)
+        # Служебные диалоги движка бывают длиннее всего сценария короткой игры.
+        # Они тоже переводятся, но не должны определять язык её реплик.
+        sample = [e.source for e in project.entries if not (e.notes or {}).get("engine_text")]
+        if len(sample) < 3 or sum(map(len, sample)) < 32:
+            sample = [e.source for e in project.entries]
+        src = lang.detect(sample)
         project.meta["source_lang"] = src
         before = len(project.entries)
         project.entries = [e for e in project.entries
                            if lang.translatable(e.source, src) or not lang.has_cjk(e.source)]
         if src != "en":
             self.info(f"Язык оригинала: {lang.name(src, 1)}")
+        project.meta["language_excluded"] = before - len(project.entries)
         if before != len(project.entries):
-            log.info("Строки на других языках игры (%d) не переводятся", before - len(project.entries))
+            self.info(f"Вне выбранного языка ({src}) осталось строк: {before - len(project.entries)}")
+
+    def _translator_for_language(self, src: str) -> None:
+        """Игра не на английском, а выбран OPUS-MT (он только с английского): машинный перевод делает
+        Hy-MT2 — он знает 33 языка. Раньше русификация останавливалась с просьбой выбрать нейросеть."""
+        if self.translator.supports(src):
+            return
+        alt = getattr(self.translator, "for_language", None)
+        other = alt(src) if alt is not None else None
+        if other is None:
+            return
+        from ..translation import lang
+        self.info(f"Игра на {lang.name(src, 3)} языке — переводит Hy-MT2: OPUS-MT понимает только английский")
+        try:
+            self.translator.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self.translator = other
 
     def _merge_previous(self, project: TranslationProject, work_dir: Path) -> None:
         # переводы прошлого прохода берём, только если переводил тот же способ и та же модель:
@@ -497,10 +607,11 @@ class Pipeline:
             return
         if old.engine != project.engine:
             return
-        if old.meta.get("translator", translator_id) != translator_id and not self.options.reuse_translations:
-            self.info("Способ перевода изменился — текст переводится заново")
-            return
-        n = project.merge_translations(old)
+        manual_only = (old.meta.get("translator", translator_id) != translator_id
+                       and not self.options.reuse_translations)
+        if manual_only:
+            self.info("Способ перевода изменился. Сохраняем ручные правки и официальный перевод")
+        n = project.merge_translations(old, manual_only=manual_only)
         from ..translation.markup import normalize_layout, same_markup
         from .universal import EntryStatus
         from ..translation.filters import is_transliteration
@@ -512,10 +623,21 @@ class Pipeline:
         for e in project.entries:        # переводы прошлых версий программы — к нынешним правилам
             if not e.translation:
                 continue
+            if (e.notes.get("edited") or e.notes.get("official")) and same_markup(e.source, e.translation):
+                continue
             if filters.is_brand(e.source) and not (e.notes or {}).get("edited"):
                 e.translation, e.status = None, EntryStatus.SKIPPED  # «English» в выборе языка — как в игре
                 n -= 1
                 continue
+            if not project.forced_glossary.get(e.source.strip()):
+                unchanged = edges.unchanged_action(e.source, e.translation, project.meta.get("source_lang") or "en")
+                if unchanged:
+                    e.translation, e.status = None, EntryStatus.NEW
+                    if unchanged == "skip":
+                        e.status = EntryStatus.SKIPPED
+                        e.notes["translation_origin"] = "unchanged"
+                    n -= 1
+                    continue
             if keys.stale(e.source, e.translation):
                 e.translation, e.status = None, EntryStatus.NEW      # клавиши — по правилу, не из прошлого
                 n -= 1
@@ -570,19 +692,27 @@ class Pipeline:
         result.translated_lines = st["translated"] + st["approved"]
         result.skipped_lines = st["skipped"]
         result.failed_lines = st["failed"] + (st["new"] if result.injected else 0)
+        result.pending_lines = 0 if result.injected else st["new"]
         result.warnings.extend(w for w in project.warnings if w not in result.warnings)
         result.errors.extend(project.errors)
         if result.injected:
+            if project.meta.get("unity_bepinex_blocked"):
+                result.static_strings = (project.meta.get("unity_direct") or {}).get("strings")
             result.instructions = plugin.post_inject_instructions()
+            if not project.meta.get("safe_mode") and getattr(plugin, "supports_safe_mode", False):
+                result.instructions.append(SAFE_MODE_TIP)
+            result.launch_options = getattr(plugin, "steam_launch_options", lambda: "")()
             result.live = plugin.supports_live
             result.game_exe = str((project.meta.get("unity") or {}).get("exe") or "")
         result.success = result.injected and not result.errors and (
             result.translated_lines > 0 or plugin.runtime_translation)
         project.meta["last_result"] = {"success": result.success, "translated": result.translated_lines,
-                                       "failed": result.failed_lines}
+                                       "failed": result.failed_lines, "pending": result.pending_lines}
         if save:
             try:
                 project.save()
-            except OSError as exc:
-                log.warning("Проект не сохранён: %s", exc)
+            except (OSError, MemoryError) as exc:
+                detail = "не хватает оперативной памяти" if isinstance(exc, MemoryError) else str(exc)
+                log.warning("Проект не сохранён: %s", detail)
+                result.warnings.append(f"Последний прогресс не сохранён. Причина — {detail}.")
         return result

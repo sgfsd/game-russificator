@@ -27,6 +27,7 @@ from ..core.universal import Entry, TextKind
 from . import edges, keys, lang, markup
 from .base import Translator
 from .filters import is_brand, is_transliteration, looks_technical, looks_translatable
+from .length import was_trimmed
 from .memory import TranslationMemory
 from .service import translate_by_segments
 
@@ -122,11 +123,16 @@ class LiveServer:
         # ники, коды, журналы и пути игра показывает как есть — возвращаем без перевода
         if not looks_translatable(text) or looks_technical(text) or is_brand(text):
             return text
+        # уже русский текст (перевод из данных игры с латиницей внутри: «DLC», названия) — XUnity прислал его
+        # по ошибке; переводчик с английского испортил бы русские слова
+        if markup.is_cyrillic(text):
+            return text
         hint = keys.plan(text)
         if hint is not None:            # «SPACE» → «ПРОБЕЛ», подсказка управления — по колонкам
             parts = keys.to_translate(hint)
             done = {t: self.translate(t) for t in parts}
-            return keys.assemble(hint, {t: v for t, v in done.items() if v}) or text
+            result = keys.assemble(hint, {t: v for t, v in done.items() if v}) or text
+            return keys.fit_command_columns(text, result)
         if not self.wait_ready(self.READY_TIMEOUT):   # cache_id уточняется при подготовке переводчика
             return None
         # строка чужой локализации игры (китайская, японская, корейская рядом с английской: «攻撃», «UI尺寸»)
@@ -141,8 +147,19 @@ class LiveServer:
                     hit = self.memory.get_many(self.translator.memory_ns(text), [key]).get(key)
             except Exception:  # noqa: BLE001
                 hit = None
-            if hit and not is_transliteration(text, hit):
-                return hit
+            stale = getattr(self.translator, "stale", None)
+            if (hit and not is_transliteration(text, hit) and not was_trimmed(text, hit)
+                    and not (stale and stale(text, hit))):
+                # Older namespaces can contain truncated text or lost rich-text
+                # tags. Validate memory hits just as we validate fresh output.
+                if hit == text:
+                    return text
+                checked, why = edges.check(text, markup.normalize_layout(text, hit), None,
+                                           getattr(self.translator, "source_lang", "en"))
+                if not why:
+                    checked = edges.fix(text, checked)
+                    if markup.same_markup(text, checked):
+                        return checked
         started = time.monotonic()
         try:
             with self._lock:  # переводчики (особенно локальная нейросеть) — по одному запросу

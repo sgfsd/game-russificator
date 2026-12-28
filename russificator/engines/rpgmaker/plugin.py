@@ -27,7 +27,7 @@ from ...core.plugin_api import Detection, EnginePlugin, ExportPlan
 from ...core.universal import ExtractionResult, TranslationProject
 from ...fonts.cmap import codepoints
 from . import detect as _detect
-from . import mv_mz, old_marshal
+from . import display, mv_mz, old_marshal
 from . import ruby_marshal as M
 
 VERSION_TITLES = _detect.RPGMAKER_VERSIONS
@@ -50,6 +50,10 @@ class RPGMakerPlugin(EnginePlugin):
     title = "RPG Maker"
     version: Optional[str] = None
 
+    @property
+    def supports_safe_mode(self) -> bool:   # MV/MZ: всё, кроме реплик, — словарём показа
+        return self.version in ("mv", "mz")
+
     def detect(self, game_dir: Path) -> Detection:
         version, conf, details, notes = _detect.detect(Path(game_dir))
         self.version = version
@@ -62,6 +66,19 @@ class RPGMakerPlugin(EnginePlugin):
             return ExtractionResult([], warnings=["Движок RPG Maker не распознан."])
         if self.version in ("mv", "mz"):
             entries, warnings, _ = mv_mz.extract(game_dir)
+            try:   # надписи из скриптов, плагинов, заметок и найденные во время игры — в словарь показа
+                entries += display.collect(game_dir, {e.source for e in entries}, project.work_dir)
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"Надписи из кода и плагинов не собраны: {exc}")
+            try:   # строки, по которым ищут плагины и скрипты, в файлах не переводятся (только на экране)
+                from ...translation import refs as _refs
+                n = _refs.guard(entries, mv_mz.collect_refs(game_dir),
+                                skip=lambda e: e.target_key.startswith(display.KEY_PREFIX)
+                                or mv_mz.message_key(e.target_key))
+                if n:
+                    project.meta["rpgmaker_refs"] = n
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"Ссылки игры (строки, по которым ищут плагины) не собраны: {exc}")
         elif self.version in ("xp", "vx", "ace"):
             entries, warnings = old_marshal.extract(game_dir, self.version)
         elif self.version in ("2k", "2k3"):
@@ -78,6 +95,14 @@ class RPGMakerPlugin(EnginePlugin):
             project.add_entry(e)
         project.meta["rpgmaker_version"] = self.version
         return ExtractionResult(entries, meta={"version": self.version}, warnings=warnings)
+
+    def harvest_live(self, game_dir: Path, work_dir: Path) -> int:
+        """Перед откатом: латинские надписи, которые плагин заметил в игре, — в проект."""
+        return display.harvest(Path(game_dir), Path(work_dir))
+
+    def seed_live(self, work_dir: Path, rows: List[dict]) -> None:
+        display.seed(Path(work_dir), [r.get("s", "") for r in rows
+                                      if str(r.get("k", "")).startswith(display.KEY_PREFIX) and r.get("t")])
 
     def inject(self, game_dir: Path, project: TranslationProject) -> None:
         game_dir = Path(game_dir)

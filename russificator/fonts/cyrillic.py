@@ -283,20 +283,25 @@ def mask_grid(boxes: Dict[str, GlyphBox], cap: float) -> Optional[float]:
     if len(data) < 6:
         return None
     best = None
-    for g10 in range(20, int(cap * 10 / 4) + 1):
-        g = g10 / 10.0
-        tol = max(0.75, 0.08 * g)
-        hits = total = 0
+    # все шаги сетки разом (строка матрицы — шаг): те же действия над теми же числами, что и по шагу
+    # в цикле, только без тысяч вызовов numpy — шрифтов в игре бывает больше полусотни
+    steps = [g10 / 10.0 for g10 in range(20, int(cap * 10 / 4) + 1)]
+    if steps:
+        g = np.array(steps)[:, None]
+        tol = np.maximum(0.75, 0.08 * g)
+        hits = np.zeros(len(steps), dtype=np.int64)
+        total = 0
         for xs, ys in data:
             for v in (xs, ys):
                 if not len(v):
                     continue
-                off = float(np.median(np.mod(v, g)))         # сдвиг сетки у этой буквы
-                e = np.abs(((v - off + g / 2) % g) - g / 2)
-                hits += int((e <= tol).sum())
+                off = np.median(np.mod(v[None, :], g), axis=1)[:, None]    # сдвиг сетки у этой буквы
+                e = np.abs(((v[None, :] - off + g / 2) % g) - g / 2)
+                hits += (e <= tol).sum(axis=1)
                 total += len(v)
-        if total and hits >= 0.95 * total:
-            best = g
+        for step, h in zip(steps, hits.tolist()):
+            if total and h >= 0.95 * total:
+                best = step
     if best is None or not 4 <= cap / best <= 24:
         return None
     return best

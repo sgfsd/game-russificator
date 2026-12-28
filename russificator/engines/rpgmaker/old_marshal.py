@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ...core.universal import Entry, EntryStatus, TextKind
 from . import ruby_marshal as M
 from . import layout, rgss_scripts
-from .mv_mz import join_lines
+from .mv_mz import join_lines, message_notes
 from .rgssad import RgssArchive, find_archive
 
 EXT = {"xp": "rxdata", "vx": "rvdata", "ace": "rvdata2"}
@@ -96,6 +96,11 @@ def extract(game_root: Path, version: str) -> Tuple[List[Entry], List[str]]:
             warnings.append(f"Не удалось разобрать {name}: {exc}")
             continue
         if is_map and isinstance(data, M.RubyObject):
+            # название карты VX/VX Ace — всплывает при входе на карту (в XP такого поля нет)
+            shown = data.get("display_name")
+            if M.is_text(shown) and shown.strip():
+                key = f"{name}|display_name"
+                entries.append(Entry(id=_eid(key), source=str(shown), kind=TextKind.UI, target_key=key))
             for ev_id, ev in _events(data.get("events")):
                 for p_i, page in enumerate(ev.get("pages") or []):
                     if isinstance(page, M.RubyObject):
@@ -195,13 +200,15 @@ def _commands(cmds: List[Any], prefix: str, version: str, out: List[Entry]) -> N
                 val = _param(cmds[j], 0)
                 lines.append(str(val) if M.is_text(val) else "")
                 j += 1
-            text = join_lines(lines)
+            # бегущая строка (титры, стихи): строки — вёрстка, как в MV/MZ, а не один абзац
+            text = join_lines(lines, scroll=code == 105)
             if text.strip():
                 key = f"{prefix}|c{i}|{'msg' if code == 101 else 'scroll'}"
                 face = version != "xp" and code == 101 and bool(M.is_text(_param(cmd, 0)) and str(_param(cmd, 0)))
                 out.append(Entry(id=_eid(key), source=text,
                                  kind=TextKind.DIALOGUE if code == 101 else TextKind.NARRATION,
-                                 neighbors=context[-2:], target_key=key, notes={"face": face}))
+                                 neighbors=context[-2:], target_key=key,
+                                 notes=message_notes(lines, face) if code == 101 else {"face": face}))
                 context.append(text)
             i = j
             continue
@@ -298,6 +305,10 @@ def _unpack_archive(game_root: Path, archive: RgssArchive, backup) -> None:
 def _apply(data: Any, stem: str, name: str, keys: Dict[str, Entry], version: str) -> int:
     count = 0
     if re.fullmatch(r"Map\d+", stem) and isinstance(data, M.RubyObject):
+        e = keys.get(f"{name}|display_name")
+        if e is not None and M.is_text(data.get("display_name")):
+            data.ivars["@display_name"] = e.translation
+            count += 1
         for ev_id, ev in _events(data.get("events")):
             for p_i, page in enumerate(ev.get("pages") or []):
                 if isinstance(page, M.RubyObject):
@@ -381,7 +392,8 @@ def _apply_list(cmds: List[Any], prefix: str, keys: Dict[str, Entry], version: s
             if version == "xp" and code == 101:
                 old.insert(0, str(_param(cmd, 0) or ""))
             english = max([0.0] + [layout.text_width(s, box) for s in old])
-            lines = layout.wrap(e.translation, box, face=bool((e.notes or {}).get("face")),
+            text = layout.restore_wait_rows(old, e.translation) if code == 101 else e.translation
+            lines = layout.wrap(text, box, face=bool((e.notes or {}).get("face")),
                                 scroll=code == 105, min_width=english)
             template = cmds[i + 1] if j > i + 1 else cmd
             if version == "xp" and code == 101:

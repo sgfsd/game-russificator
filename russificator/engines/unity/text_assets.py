@@ -26,6 +26,8 @@ import json
 import logging
 import re
 import unicodedata
+from collections import Counter
+from dataclasses import dataclass
 from typing import Callable, Iterator, List, Optional, Tuple
 
 from ...translation.filters import looks_like_sentence, looks_spoken, looks_technical, looks_translatable
@@ -254,7 +256,7 @@ def binary_texts(raw: bytes) -> Iterator[Tuple[str, bool]]:
 
 
 def extract(text: str, add: AddFn, seen: Optional[AddFn] = None, tables: bool = True,
-            prefix: Optional[AddFn] = None) -> None:
+            prefix: Optional[AddFn] = None, official: Optional[Callable[[str, str], None]] = None) -> None:
     """Передать в ``add`` строки для перевода из текста ассета. ``seen`` получает все строки-кандидаты
     до отбора (для проверки полноты перевода: что было в файле, но отброшено). ``tables=False`` — не
     считать файл таблицей локализации (титры, списки спонсоров: там имена людей). ``prefix`` получает
@@ -290,7 +292,9 @@ def extract(text: str, add: AddFn, seen: Optional[AddFn] = None, tables: bool = 
     if head.startswith("<"):
         _xml(text, add, want)
         return
-    if _csv(text, add, want):
+    if _records(text, add, seen):
+        return
+    if _csv(text, add, want, official if tables else None):
         return
     for line in text.splitlines():
         line = line.strip()
@@ -473,12 +477,168 @@ def _json_strings(node, key: str, depth: int = 0) -> Iterator:
                 yield from _json_strings(v, key, depth + 1)
 
 
-def _csv(text: str, add: AddFn, want: WantFn = _wanted) -> bool:
+#: строка-ключ записи таблицы: «@FullScreen», «#menu.start»
+_REC_KEY_RE = re.compile(r"^([@#$!])[A-Za-z_][\w.\-/:]*$")
+
+
+@dataclass
+class RecordValue:
+    """Значение в таблице-записях: ``text`` — как в файле (переводы строк — ``\\n``), ``start``/``end`` —
+    его место в файле, ``column`` — номер значения в записи (язык)."""
+    start: int
+    end: int
+    column: int
+    text: str
+    record: int = 0
+
+
+def records(text: str) -> Optional[Tuple[List[RecordValue], List[int]]]:
+    """Таблица локализации «запись = ключ + значения на языках» (Flowers and Deities, issue #9)::
+
+        @FullScreen
+        &Full Screen
+        &全屏模式
+
+    Значение начинается со знака (``&``) и продолжается следующими строками; строка с другим знаком
+    (``%Welcome…`` — следующая реплика той же записи) — отдельное значение того же языка без знака.
+    Возвращает (значения, колонки языка оригинала) или None, если файл не такой. Раньше файл читался
+    построчно как простой текст: короткие подписи («Full Screen», «Music») отсеивались как не фразы,
+    а многострочные значения рвались на куски."""
+    lines = text.splitlines(keepends=True)
+    keyed = [i for i, ln in enumerate(lines) if _REC_KEY_RE.match(ln.strip())]
+    if len(keyed) < 8:
+        return None
+    ksig = Counter(lines[i].strip()[0] for i in keyed).most_common(1)[0][0]
+    keyed = [i for i in keyed if lines[i].strip()[0] == ksig]
+    after = Counter(lines[i + 1].lstrip()[:1] for i in keyed if i + 1 < len(lines))
+    if not after:
+        return None
+    vsig, cnt = after.most_common(1)[0]
+    if not vsig or vsig.isalnum() or vsig.isspace() or vsig in "[<{(\"'" or cnt < 0.8 * len(keyed):
+        return None
+    values: List[RecordValue] = []
+    cur: Optional[List] = None                       # [начало, конец, колонка, части]
+    column = -1
+    record = 0
+    blanks = 0                                       # пустые строки подряд внутри значения
+    pos = 0
+
+    def close() -> None:
+        nonlocal cur
+        if cur is not None and cur[3]:
+            values.append(RecordValue(cur[0], cur[1], cur[2], "\n".join(cur[3]), record))
+        cur = None
+
+    for ln in lines:
+        body = ln.rstrip("\r\n")
+        stripped = body.strip()
+        lead = len(body) - len(body.lstrip())
+        if not stripped:
+            # пустая строка значение не заканчивает: «&[0Core Changes:]…↵↵[0Unit Balance:]…» — один текст
+            # (игра читает значение до следующего «&» или ключа); пустые строки в конце в него не входят
+            blanks += 1
+            pos += len(ln)
+            continue
+        gap, blanks = blanks, 0
+        if stripped[0] == ksig and _REC_KEY_RE.match(stripped):
+            close()
+            column = -1
+            record += 1
+        elif stripped[0] == vsig and column >= -1:
+            close()
+            column += 1
+            cur = [pos + lead, pos + len(body), column, [stripped]]
+        elif cur is not None and stripped[0] in "%|~^$" and stripped[0] != vsig and len(stripped) > 1 \
+                and stripped[1:2].strip() and not stripped[1].isdigit():
+            col = cur[2]
+            close()                                   # «%Welcome…»: следующая реплика записи, знак — не текст
+            cur = [pos + lead + 1, pos + len(body), col, [stripped[1:]]]
+        elif cur is not None:
+            cur[1] = pos + len(body)
+            cur[3].extend([""] * gap + [body])
+        pos += len(ln)
+    close()
+    if len(values) < 8:
+        return None
+    # в таблице у записей одинаковое число языков; в списке «#раздел / - пункты» (журнал изменений,
+    # заметки) пунктов в разделах по-разному — это не таблица
+    per_record: Counter = Counter()
+    for v in values:
+        per_record[v.record] = max(per_record[v.record], v.column + 1)
+    width, hits = Counter(per_record.values()).most_common(1)[0]
+    if hits < 0.7 * len(per_record):
+        return None
+    from ...translation.lang import cjk_text, detect
+    columns = sorted({v.column for v in values})
+    latin = [c for c in columns if sum(1 for v in values if v.column == c and not cjk_text(v.text))
+             > 0.6 * sum(1 for v in values if v.column == c)]
+    if latin:
+        en = [c for c in latin if detect(v.text for v in values if v.column == c) == "en"]
+        source = en[:1] or latin[:1]
+    else:
+        source = columns[:1]
+    return values, source
+
+
+def _records(text: str, add: AddFn, seen: Optional[AddFn]) -> bool:
+    found = records(text)
+    if found is None:
+        return False
+    values, source = found
+    for v in values:
+        if v.column not in source:
+            continue
+        if seen is not None:
+            seen(v.text)
+        body = v.text.lstrip("&@#$%^~! ")
+        # значения таблицы — текст для игрока по самому месту: и подписи из одного слова («Music»)
+        if body and len(v.text) <= 2500 and looks_translatable(body) and not looks_technical(body):
+            add(v.text)
+    return True
+
+
+@dataclass(frozen=True)
+class CsvColumns:
+    header: Tuple[str, ...]
+    source: Tuple[int, ...]
+    russian: Optional[int]
+    wrapped: bool
+    localization: bool
+
+    def value(self, cell: str) -> str:
+        if not self.wrapped:
+            return cell
+        # The application adds its own quotes before serializing with CSV.
+        # A mismatched cell is ambiguous. Neither consume nor replace it.
+        return cell[1:-1] if len(cell) >= 2 and cell[0] == cell[-1] == '"' else ""
+
+
+def csv_columns(header: List[str]) -> Optional[CsvColumns]:
+    """A single schema for extraction and writing, independent of the CSV dialect."""
+    names = tuple(h.strip().casefold() for h in header)
+    wrapped = bool(names) and all(not h or (len(h) > 2 and h[0] == h[-1] == '"') for h in names)
+    if wrapped:
+        names = tuple(h[1:-1] for h in names)
+    english = tuple(i for i, h in enumerate(names) if h in {"en", "eng", "english", "en-us", "en_us",
+                                                            "en-gb", "en_gb"})
+    russian = [i for i, h in enumerate(names) if h in {"ru", "rus", "russian", "ru-ru", "ru_ru", "русский"}]
+    keyed = any(h in {"key", "id", "term", "token", "identifier", "string_id", "stringid"} for h in names)
+    sources = english or tuple(i for i, h in enumerate(names) if _EN_COLUMN_RE.fullmatch(h))
+    foreign = any(h in {"de", "es", "fr", "it", "zh", "ja", "jp", "ko", "pt", "pl", "french", "german",
+                        "spanish", "japanese", "chinese"} for h in names)
+    if not sources and not (keyed and (russian or foreign)):
+        return None
+    return CsvColumns(names, sources, russian[0] if len(russian) == 1 else None, wrapped, keyed and bool(english))
+
+
+def _csv(text: str, add: AddFn, want: WantFn = _wanted,
+         official: Optional[Callable[[str, str], None]] = None) -> bool:
+    text = text.removeprefix("\ufeff")
     lines = text.splitlines()
     if len(lines) < 2:
         return False
     first = lines[0]
-    delim = "\t" if first.count("\t") >= 1 else "," if first.count(",") >= 1 else ";" if first.count(";") >= 1 else None
+    delim = "\t" if "\t" in first else "," if "," in first else ";" if ";" in first else None
     if delim is None:
         return False
     try:
@@ -487,16 +647,19 @@ def _csv(text: str, add: AddFn, want: WantFn = _wanted) -> bool:
         return False
     widths = [len(r) for r in rows[:50] if r]
     if not widths or max(widths) < 2 or widths.count(widths[0]) < len(widths) * 0.8:
-        return False                                  # не таблица, а текст с запятыми
-    header = [h.strip() for h in rows[0]]
-    cols = [i for i, h in enumerate(header) if _EN_COLUMN_RE.match(h)]
-    body = rows[1:] if cols else rows
-    for row in body:
-        for i, cell in enumerate(row):
-            if cols and i not in cols:
+        return False
+    schema = csv_columns(rows[0])
+    for row in (rows[1:] if schema else rows):
+        if schema and len(row) != len(schema.header):
+            continue
+        for i in (schema.source if schema else range(len(row))):
+            cell = schema.value(row[i]) if schema else row[i]
+            if not cell.strip():
                 continue
-            if want(cell, header[i] if cols and i < len(header) else ""):
+            if want(cell, schema.header[i] if schema else ""):
                 add(cell)
+                if schema and schema.localization and official and schema.russian is not None:
+                    official(cell, schema.value(row[schema.russian]))
     return True
 
 

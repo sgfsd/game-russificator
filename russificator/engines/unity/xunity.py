@@ -19,9 +19,10 @@ import logging
 import re
 import string
 import shutil
+import tempfile
 import zipfile
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 
 from ... import net, paths
 from .detect import UnityGame
@@ -89,20 +90,46 @@ PINNED = {
 }
 
 
+def release_asset_name(name: str) -> str:
+    """Имя копии архива во вложениях релиза программы: «+» GitHub в именах вложений не хранит."""
+    return name.replace("+", "-")
+
+
+#: архивы, которых нет на GitHub (сборки BepInEx 6 лежат только на builds.bepinex.dev — из России он
+#: часто молчит, и игры на IL2CPP не русифицировались совсем, issue #7). Их копии сборка прикладывает
+#: к каждому релизу программы (tools/release_deps.py), хеш сверяется с :data:`PINNED` тот же
+RELEASE_COPIES = [n for n in PINNED if n.startswith("BepInEx-Unity.IL2CPP-")]
+
+
+def sources(url: str) -> List[str]:
+    """Откуда качать архив: копии во вложениях релиза программы (у файлов не с GitHub), сам адрес, и всё,
+    что на GitHub, — ещё и через прокси (:func:`net.with_github_mirrors`)."""
+    from ... import __version__
+    from ...branding import REPO
+    name = url.rsplit("/", 1)[-1].replace("%2B", "+")
+    urls = []
+    if name in RELEASE_COPIES:
+        asset = release_asset_name(name)
+        urls += [f"https://github.com/{REPO}/releases/download/v{__version__}/{asset}",
+                 f"https://github.com/{REPO}/releases/latest/download/{asset}"]
+    return net.with_github_mirrors(urls + [url])
+
+
 def _cached(url: str, status: StatusFn, cancel) -> Path:
     """Архив из кэша программы (скачивается один раз на все игры, хеш и размер — строго по :data:`PINNED`;
     архив в кэше, который хешу не соответствует, скачивается заново)."""
     name = url.rsplit("/", 1)[-1].replace("%2B", "+")
     sha, size = PINNED[name]
     dest = paths.tools_dir() / "unity" / name
-    if dest.is_file() and net.file_sha256(dest) != sha:
+    if dest.is_file():
+        if dest.stat().st_size == size and net.file_sha256(dest) == sha:
+            return dest
         log.warning("архив %s в кэше не совпал с известным хешем — скачивается заново", name)
-        dest.unlink()
-    if not dest.is_file():
-        def progress(done: int, total: int) -> None:
-            status(f"Скачивание {name}: {done >> 20} из {(total >> 20) or '?'} МБ", done / total if total else None)
-        net.download(net.with_github_mirrors([url]), dest, progress=progress, cancel=cancel, sha256=sha,
-                     expected_size=size, strict=True)
+    def progress(done: int, total: int) -> None:
+        status(f"Скачивание {name}: {done >> 20} из {(total >> 20) or '?'} МБ", done / total if total else None)
+
+    net.download(sources(url), dest, progress=progress, cancel=cancel, sha256=sha,
+                 expected_size=size, strict=True, notes=lambda message: status(message, None))
     return dest
 
 
@@ -112,6 +139,9 @@ def is_installed(game_root: Path) -> bool:
 
 def install(game: UnityGame, backup, status: StatusFn = _noop, cancel=None) -> List[str]:
     """Поставить BepInEx (если его нет) и XUnity.AutoTranslator. Возвращает заметки."""
+    blocker = bepinex_blocker(game)
+    if blocker:
+        raise RuntimeError(blocker)
     notes: List[str] = []
     root = game.root
     had_bepinex = (root / "BepInEx" / "core").is_dir()
@@ -119,11 +149,15 @@ def install(game: UnityGame, backup, status: StatusFn = _noop, cancel=None) -> L
         notes.append("В игре уже установлен BepInEx (моды) — добавлен только плагин перевода.")
     else:
         status("Установка BepInEx…", None)
-        archive = _cached(bepinex_url(game), status, cancel)
-        _unzip(archive, root, backup, track_top_level=True)
+        loader = _cached(bepinex_url(game), status, cancel)
     status("Установка XUnity.AutoTranslator…", None)
-    archive = _cached(xua_url(game), status, cancel)
-    _unzip(archive, root, backup, track_top_level=not had_bepinex)
+    translator = _cached(xua_url(game), status, cancel)
+    # Все архивы проверены до первой записи в папку игры.
+    if cancel is not None and cancel.is_set():
+        raise net.Cancelled()
+    if not had_bepinex:
+        _unzip(loader, root, backup, track_top_level=True)
+    _unzip(translator, root, backup, track_top_level=not had_bepinex)
     install_plugin(game, backup)
     return notes
 
@@ -194,31 +228,72 @@ def write_plugin_config(game: UnityGame, backup, server: Optional[tuple], fit: b
 
 def config_for_friends(ini: str, tmp_font: Optional[str]) -> str:
     """AutoTranslatorConfig.ini для архива: без обращения к серверу программы (у друга её нет)."""
-    ini = re.sub(r"(?m)^Endpoint=.*$", "Endpoint=", ini)
-    if tmp_font:
-        if re.search(r"(?m)^FallbackFontTextMeshPro=", ini):
-            ini = re.sub(r"(?m)^FallbackFontTextMeshPro=.*$", f"FallbackFontTextMeshPro={tmp_font}", ini)
-        else:
-            ini = ini.replace("[Behaviour]\n", f"[Behaviour]\nFallbackFontTextMeshPro={tmp_font}\n", 1)
+    ini = re.sub(r"(?im)^([ \t]*(?:fallback)?endpoint[ \t]*=)[^\r\n]*", r"\1", ini.lstrip("\ufeff"))
+    # A previous install can still refer to a rejected bundle. Only reset
+    # the managed names, never a custom font configured by the player.
+    key = r"(?im)^([ \t]*FallbackFontTextMeshPro[ \t]*=[ \t]*)(?:arialuni_sdf_u201[89])?[ \t]*(?=\r?$)"
+    if re.search(key, ini):
+        ini = re.sub(key, lambda m: m[1] + (tmp_font or ""), ini)
+    elif tmp_font and not re.search(r"(?im)^[ \t]*FallbackFontTextMeshPro[ \t]*=", ini):
+        ini = re.sub(r"(?im)^(\[Behaviour\])(\r?\n)",
+                     lambda m: m[0] + "FallbackFontTextMeshPro=" + tmp_font + m[2], ini, count=1)
     return ini
 
 
+def _bundle_matches(game: UnityGame, header: bytes, length: int) -> bool:
+    """Require the same Unity release line. A matching year alone is insufficient."""
+    # UnityFS stores format (big endian), player version, engine revision,
+    # then file size. Only parse the bounded header of the pinned font.
+    if not header.startswith(b"UnityFS\0") or int.from_bytes(header[8:12], "big") not in (6, 7, 8):
+        return False
+    fields = header[12:].split(b"\0", 2)
+    if len(fields) != 3 or len(fields[2]) < 8 or int.from_bytes(fields[2][:8], "big") != length:
+        return False
+    revision = re.fullmatch(rb"(\d+\.\d+)\.\d+[abfp]\d+", fields[1])
+    runtime = re.match(r"(\d+\.\d+)\.", game.version or "")
+    return bool(revision and runtime and revision[1].decode("ascii") == runtime[1])
+
+
+def compatible_tmp_font(game: UnityGame, path: Path) -> bool:
+    """Check cached and previously installed fallback assets before using them."""
+    try:
+        with path.open("rb") as src:
+            valid = _bundle_matches(game, src.read(128), path.stat().st_size)
+    except OSError:
+        valid = False
+    if not valid:
+        log.warning("Пропущен неподходящий TMP-бандл %s для Unity %s", path.name, game.version)
+    return valid
+
+
 def tmp_font_file(game: UnityGame, status: StatusFn = _noop, cancel=None) -> Optional[Path]:
-    """Готовый TMP-шрифт XUnity для версии Unity игры — файлом (для архива), или None."""
+    """Extract a compatible fallback to a temporary file, then publish it atomically."""
     name = tmp_font_bundle(game)
     if name is None:
         return None
     dest = paths.sub("tmp") / "tmp_fonts" / name
-    if dest.is_file():
+    if dest.is_file() and compatible_tmp_font(game, dest):
         return dest
     archive = _cached(TMP_FONTS_URL, status, cancel)
     with zipfile.ZipFile(archive) as z:
-        member = next((n for n in z.namelist() if Path(n).name == name), None)
+        member = next((i for i in z.infolist() if Path(i.filename).name == name), None)
         if member is None:
             return None
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with z.open(member) as src, dest.open("wb") as out:
-            shutil.copyfileobj(src, out)
+        with z.open(member) as src:
+            header = src.read(128)
+            if not _bundle_matches(game, header, member.file_size):
+                log.warning("Пропущен неподходящий TMP-бандл %s для Unity %s", name, game.version)
+                return None
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            out = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
+            staged = Path(out.name)
+            try:
+                with out:
+                    out.write(header)
+                    shutil.copyfileobj(src, out)
+                staged.replace(dest)
+            finally:
+                staged.unlink(missing_ok=True)
     return dest
 
 
@@ -244,7 +319,8 @@ def _unzip(archive: Path, root: Path, backup, track_top_level: bool) -> None:
                 continue
             if dest.exists():
                 backup.save_original(dest)
-            elif not track_top_level:
+            elif not backup.is_ours(dest):
+                # Существующий каталог BepInEx может содержать файлы других модов.
                 backup.track_new(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             with z.open(info) as src, dest.open("wb") as out:
@@ -252,7 +328,7 @@ def _unzip(archive: Path, root: Path, backup, track_top_level: bool) -> None:
 
 
 def tmp_font_bundle(game: UnityGame) -> Optional[str]:
-    """Какой готовый TMP-шрифт XUnity подходит к версии Unity (или None)."""
+    """Имя кандидата из архива XUnity. Совместимость проверяется по заголовку UnityFS."""
     if not game.uses_tmp:
         return None
     # только своя версия Unity: бандл, собранный под 2019, в Unity 2020.3 роняет игру при запуске
@@ -272,16 +348,14 @@ def install_tmp_font(game: UnityGame, backup, status: StatusFn = _noop, cancel=N
         return None
     dest = game.root / name
     if dest.exists():
-        return name
-    status("Скачивание шрифта с кириллицей для TextMeshPro…", None)
-    archive = _cached(TMP_FONTS_URL, status, cancel)
-    with zipfile.ZipFile(archive) as z:
-        member = next((n for n in z.namelist() if Path(n).name == name), None)
-        if member is None:
-            return None
-        backup.track_new(dest)
-        with z.open(member) as src, dest.open("wb") as out:
-            shutil.copyfileobj(src, out)
+        return name if compatible_tmp_font(game, dest) else None
+    status("Проверка шрифта с кириллицей для TextMeshPro…", None)
+    source = tmp_font_file(game, status, cancel)
+    if source is None:
+        return None
+    backup.track_new(dest)
+    with source.open("rb") as src, dest.open("xb") as out:
+        shutil.copyfileobj(src, out)
     return name
 
 
@@ -296,7 +370,8 @@ XUNITY_LANGS = {"zh": "zh-CN"}
 
 
 def write_config(game: UnityGame, backup, live: bool, tmp_font: Optional[str], partial: bool = False,
-                 getter_compat: bool = False, imgui: bool = False, source: str = "en") -> None:
+                 getter_compat: bool = False, imgui: bool = False, source: str = "en",
+                 text_sources: Iterable[str] = ()) -> None:
     """Настройки XUnity.AutoTranslator под русский язык и наш сервер перевода.
 
     ``partial`` — текст, который игра выводит по букве (монологи, «печатная
@@ -314,6 +389,15 @@ def write_config(game: UnityGame, backup, live: bool, tmp_font: Optional[str], p
     «The Sacred↵Sword» у Celestian Tales), не мешают найти фразу в словаре: для английского XUnity
     заменяет перенос пробелом (слова не склеиваются), а ключи словаря хранит и в таком виде.
     """
+    from ...translation.keys import has_command_table
+
+    # XUnity flattens long multiline messages before the live server sees
+    # them. A command list needs its row boundaries; keep NGUI's own policy.
+    sources = tuple(text_sources)
+    ignore_breaks = not has_command_table(sources)
+    # One split for a rich chat header, a second for its formatted body.
+    # Do not enable deeper parsing for ordinary flat dictionaries.
+    parser_depth = 2 if any(_FMT_RE.search(t) for t in sources) else 1
     endpoint = "CustomTranslate" if live else ""
     ini = f"""[Service]
 Endpoint={endpoint}
@@ -335,10 +419,11 @@ EnableTextMesh=True
 EnableIMGUI={imgui}
 
 [Behaviour]
+MaxTextParserRecursion={parser_depth}
 MaxCharactersPerTranslation={MAX_CHARS}
 GeneratePartialTranslations={partial}
 TextGetterCompatibilityMode={getter_compat}
-IgnoreWhitespaceInDialogue=True
+IgnoreWhitespaceInDialogue={ignore_breaks}
 IgnoreWhitespaceInNGUI=True
 MinDialogueChars=20
 EnableUIResizing=True
@@ -383,8 +468,8 @@ def entrypoint_assembly(game: UnityGame) -> str:
 #: качает что должен и закрывается»). Новый BepInEx, который это чинит, — поднять вместе с ним
 IL2CPP_BEPINEX_MAX_METADATA = 31
 
-_FILES_AND_LIVE = (" Перевод вписан прямо в файлы игры, а текст, который собирает код игры, переводит "
-                   "«Живой перевод» поверх экрана.")
+_FILES_AND_LIVE = (" Доступен только перевод в файлах игры. Динамические надписи могут остаться "
+                   "на языке игры. Экранный перевод включается отдельно.")
 
 
 def bepinex_blocker(game: UnityGame) -> str:
@@ -402,6 +487,18 @@ def bepinex_blocker(game: UnityGame) -> str:
     MonoBehaviour, и с ним вся игра). Подложить полные библиотеки (dll_search_path_override) нельзя:
     код самой игры урезан под урезанные библиотеки, и с полными у его корутин не собираются таблицы
     методов (TypeLoadException: VTable setup failed) — игра зависает."""
+    core = game.root / "BepInEx" / "core"
+    if core.exists() and plugin_name(game) is None:
+        return ("Установленный BepInEx не соответствует типу игры или неполон. "
+                "Модули перевода поверх него не устанавливаются." + _FILES_AND_LIVE)
+    # В этих ветках x86 наблюдались аварии уже на оригинальных ресурсах:
+    # Mono при выгрузке домена даже без плагинов, IL2CPP при работе XUnity.
+    # Ограничение относится к проверенным веткам и закреплённым версиям загрузчика.
+    if game.arch == "x86" and (
+            (game.backend == "mono" and game.version.startswith("2021.3.") and BEPINEX5 == "5.4.23.5")
+            or (game.backend == "il2cpp" and game.version.startswith("2021.1.") and BEPINEX6_BUILD == "788")):
+        return (f"Unity {game.version} x86 ({game.backend}): с этой версией BepInEx встречаются "
+                "сбои при запуске или выходе. Загрузчик и плагины не добавлены." + _FILES_AND_LIVE)
     if game.backend == "il2cpp":
         from .extract import metadata_version
         meta = game.data / "il2cpp_data" / "Metadata" / "global-metadata.dat"
@@ -602,6 +699,23 @@ def encode(text: str) -> str:
     return "".join(out)
 
 
+def chat_rules() -> List[str]:
+    """Preserve the timestamp and handle in a rich-text <sender> message.
+
+    In <</color> the first '<' is visible punctuation. XUnity's generic
+    rich-text parser can swallow the closing tag together with it. The
+    splitter runs first and copies *_i verbatim, including spaces. Restrict
+    it to single-line, plain message bodies so nested formatting still
+    goes through the normal parser.
+    """
+    color = r"<color=#[A-Fa-f0-9]{6}(?:[A-Fa-f0-9]{2})?>"
+    stamp = r"\d{1,2}:\d{2}(?::\d{2})?[ \t]+"
+    header = (color + stamp + r"<</color>" + color + r"[^<>\r\n]{1,80}</color>"
+              + color + r"></color>[ \t]+")
+    return [_rule("sr", r"^(?<header_i>" + header + r")(?<body>[^\s<>][^\r\n<>]*)$",
+                  "${header_i}${body}")]
+
+
 def prefix_rules(prefixes: List[str], pairs: Dict[str, str]) -> List[str]:
     """Правила XUnity для текста «подпись + вставка»: ``Pro Tip: <совет>`` -> ``Совет: <перевод совета>``.
 
@@ -626,6 +740,11 @@ def prefix_rules(prefixes: List[str], pairs: Dict[str, str]) -> List[str]:
 def _rule(kind: str, regex: str, value: str) -> str:
     """Строка правила XUnity: ключ и значение экранируются целиком (``\\`` -> ``\\\\``, ``=`` -> ``\\=``,
     ``//`` -> ``\\u002F``), XUnity раскрывает это обратно в точное регулярное выражение."""
+    # RegexTranslation and RegexTranslationSplitter (XUnity 5.6.2) strip
+    # everything outside the first and last quote on *each* side. Enclose
+    # a quoted replacement too, or the sentence around it disappears.
+    if '"' in value or value.startswith(kind + ":"):
+        value = '"' + value + '"'
     return f'{encode(f"{kind}:" + chr(34) + regex + chr(34))}={encode(value)}'
 
 
@@ -648,10 +767,17 @@ def template_rules(pairs: Dict[str, str]) -> List[str]:
     есть (``r:``), текстовые вставки XUnity переводит отдельно (``sr:`` — по словарю
     или живым переводом).
     """
+    from ...translation.keys import command_append
+
     scored = []
     for src, tr in pairs.items():
-        if "{" not in src or not tr or len(src) > 300 or '"' in src or '"' in tr:
-            continue                      # кавычки в правиле XUnity читает как границы регулярки
+        if "{" not in src or not tr or len(src) > 300:
+            continue
+        # A flexible whitespace match would swallow the line break
+        # between a previous table and the appended command. Translate the
+        # whole help table with its structured columns instead.
+        if command_append(src):
+            continue
         items = list(_FMT_RE.finditer(src))
         if not items or len(items) > 6:
             continue
@@ -693,7 +819,99 @@ def template_rules(pairs: Dict[str, str]) -> List[str]:
             continue
         scored.append((letters, _rule("r" if numeric else "sr", "^" + "".join(parts) + "$", value)))
     scored.sort(key=lambda x: -x[0])
-    return [r for _, r in scored[:MAX_TEMPLATE_RULES]]
+    # XUnity 5.6.2 scans each rule list from the last registered rule.
+    # Select the most specific templates before reversing lookup order.
+    return [r for _, r in reversed(scored[:MAX_TEMPLATE_RULES])]
+
+
+#: служебный знак в начале строки, который игра убирает перед показом («&Pop-Up Scale» → «Pop-Up Scale»)
+_SIGIL_RE = re.compile(r"^[&]\s?")
+#: значок по имени: «[Token:Equip]», «[icon:sword]» — игра показывает вместо него картинку (<sprite=37>)
+_ICON_TOKEN_RE = re.compile(r"\[[A-Za-z_][\w.!]*:[\w.!:]*\]")
+#: на месте кодов игры при показе — теги Unity (или ничего): «<sprite=37><color=#EFD885>»
+_TAGS_GROUP = r"((?:<[^<>\n]{1,200}>)*)"
+MAX_MARKUP_RULES = 4000
+
+
+def _game_codes(text: str) -> List[tuple]:
+    """Коды игры в строке — группами подряд стоящих: [(начало, конец, текст группы)]. Код — цвет «[4…]» с
+    закрывающей скобкой или значок «[Token:Equip]»; теги Unity («<b>») игра и так показывает как есть."""
+    from ...translation import markup as _m
+    spans = []
+    for m in _m.markup_matches(text):
+        tok = m.group(0)
+        if m.re is _m.MARKUP_RE and (m.group("bcode") or _ICON_TOKEN_RE.fullmatch(tok)):
+            spans.append([m.start(), m.end()])
+        elif m.re is not _m.MARKUP_RE and tok == "]":
+            spans.append([m.start(), m.end()])
+    groups: List[list] = []
+    for a, b in spans:
+        if groups and groups[-1][1] == a:
+            groups[-1][1] = b
+        else:
+            groups.append([a, b])
+    return [(a, b, text[a:b]) for a, b in groups]
+
+
+def markup_rules(pairs: Dict[str, str]) -> tuple:
+    """Строки со своей разметкой игры, которую игра переделывает в теги Unity прямо перед показом (issue
+    #9, Flowers and Deities): в файлах «&Use number keys for [4quick casting].», на экране «Use number keys
+    for <color=#9DE58A>quick casting</color>.» — по словарю XUnity не совпадало, и перевод почти не
+    применялся. Возвращает (точные записи, правила).
+
+    * знак в начале строки, который игра убирает («&Pop-Up Scale»), — точная запись без него;
+    * строка с кодами цвета и значками — правило-регулярка: на месте каждой группы кодов — любые теги
+      Unity (или ничего), они же переносятся в перевод на место тех же кодов.
+    """
+    exact: Dict[str, str] = {}
+    rules = []
+    for src, tr in pairs.items():
+        if not tr or len(src) > 1500:
+            continue
+        sigil = _SIGIL_RE.match(src)
+        body = src[sigil.end():] if sigil else src
+        tr_body = tr[_SIGIL_RE.match(tr).end():] if sigil and _SIGIL_RE.match(tr) else tr
+        groups = _game_codes(body)
+        if not groups:
+            if sigil and body.strip() and body not in pairs:
+                exact[body] = tr_body
+            continue
+        tr_groups = _game_codes(tr_body)
+        if sorted(g[2] for g in groups) != sorted(g[2] for g in tr_groups):
+            continue                                  # перевод разбил или переставил коды — не сопоставить
+        number: Dict[str, List[int]] = {}
+        for n, g in enumerate(groups, 1):
+            number.setdefault(g[2], []).append(n)
+        parts, pos = [], 0
+        for a, b, _ in groups:
+            parts.append(_flex_ws(_net_regex_escape(body[pos:a])))
+            parts.append(_TAGS_GROUP)
+            pos = b
+        parts.append(_flex_ws(_net_regex_escape(body[pos:])))
+        # пробел рядом с кодом игра может убрать вместе с ним — у групп пробелы необязательны
+        pattern = "".join(parts).replace(r"\s+" + _TAGS_GROUP, r"\s*" + _TAGS_GROUP) \
+            .replace(_TAGS_GROUP + r"\s+", _TAGS_GROUP + r"\s*")
+        # игра ещё и оборачивает строку тегами («<sprite=23>Choose <color=…>Combat Style</color>.») — по
+        # краям любые теги (лениво: коды у самых краёв забирают свои теги первыми), в переводе — тоже по краям
+        last = len(groups) + 1
+        head = r"((?:<[^<>\n]{1,200}>\s*)*?)"
+        tail = r"((?:\s*<[^<>\n]{1,200}>)*?)"
+        pattern = ("^" + (r"(?:" + _net_regex_escape(sigil.group(0).strip()) + r"\s*)?" if sigil else "")
+                   + head + pattern + tail + "$")
+        value, pos, used = ["$1"], 0, {k: [n + 1 for n in v] for k, v in number.items()}
+        for a, b, tok in tr_groups:
+            value.append(tr_body[pos:a].replace("$", "$$"))
+            n = used[tok].pop(0)
+            value.append(f"${{{n}}}" if tr_body[b:b + 1].isdigit() else f"${n}")   # «$1» перед цифрой — «$10»
+            pos = b
+        value.append(tr_body[pos:].replace("$", "$$"))
+        value.append(f"${last + 1}")
+        if value[1][:1].isdigit():
+            value[0] = "${1}"
+        rules.append(_rule("r", pattern, "".join(value)))
+        if len(rules) >= MAX_MARKUP_RULES:
+            break
+    return exact, rules
 
 
 def template_fragments(pairs: Dict[str, str]) -> Dict[str, str]:
@@ -805,17 +1023,27 @@ def short_guards(pairs: Dict[str, str]) -> List[str]:
     return out
 
 
-def write_translations(game: UnityGame, backup, pairs: Dict[str, str], rules: Optional[List[str]] = None) -> int:
+def write_translations(game: UnityGame, backup, pairs: Dict[str, str], rules: Optional[List[str]] = None,
+                       *, identities: Iterable[str] = ()) -> int:
+    from ...translation.keys import assembled_tables, fit_command_columns
+
     lines = ["// Русификация (Game Russificator). Формат: оригинал=перевод.",
              "// Этот файл можно править вручную — изменения подхватятся при запуске игры."]
     if rules:
         lines += ["// Подписи, к которым игра приклеивает текст (переводятся по частям):"] + list(rules)
     n = 0
-    for src, dst in pairs.items():
+    for src, dst in (pairs | assembled_tables(pairs)).items():
         if not src.strip() or not dst.strip() or src == dst or len(src) > MAX_CHARS:
             continue
-        lines.append(f"{encode(src)}={encode(dst)}")
+        lines.append(f"{encode(src)}={encode(fit_command_columns(src, dst))}")
         n += 1
+    # Without an explicit identity pair, the live provider may translate a
+    # contributor's handle even after the offline pass deliberately skipped it.
+    for src in sorted(set(identities)):
+        if (not src or src in pairs or src != src.strip() or len(src) > MAX_CHARS
+                or src.startswith(("r:", "sr:", "//", "#")) or any(c in src for c in "\r\n=")):
+            continue
+        lines.append(f"{encode(src)}={encode(src)}")
     lines += ["// Короткие строки — как есть: иначе XUnity подставит в них начало чужого перевода",
               "// (частичные переводы для печатающегося текста: «B» → «Б», «I» → «Вс»)."] + short_guards(pairs)
     lang_dir = game.root / "BepInEx" / "Translation" / "ru"
@@ -844,7 +1072,8 @@ def resize_rules(ui: List[dict], pairs: Dict[str, str]) -> List[str]:
         tr = pairs.get(src)
         if not tr or tr == src or not path or size <= 0 or "=" in path:
             continue
-        lo = max(min(size, 10.0), round(size * 0.6))
+        # TMP world-space text can use fractional sizes. A 10 pt floor would freeze it.
+        lo = size * 0.6 if size <= 10 else max(10, round(size * 0.6))
         cmd = f"AutoResize(true,{lo:g},{size:g})"
         rules[path] = cmd
         if not item.get("scene"):

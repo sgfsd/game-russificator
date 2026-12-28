@@ -33,6 +33,19 @@ class TextUsage:
     appends: int = 0          # text = text + … (чтение текста обратно и дописывание)
     length_reveals: int = 0   # maxVisibleCharacters по длине text
     imgui_calls: int = 0      # вызовы GUI/GUILayout, рисующие текст
+    callback_appends: int = 0
+
+    @property
+    def getter_compatible(self) -> bool:
+        # XUnity 5.6.2 TextGetterCompatModeHelper assumes a fifth managed
+        # stack frame for external labels. A Unity callback can be the last
+        # managed frame. Prefer complete lines to an exception in Update.
+        return self.appends > 0 and not self.length_reveals and not self.callback_appends
+
+
+_TEXT_COMPONENTS = frozenset({"Text", "TMP_Text", "TextMeshPro", "TextMeshProUGUI", "TextMesh", "UILabel"})
+_UNITY_CALLBACKS = frozenset({"Update", "FixedUpdate", "LateUpdate", "OnGUI", "Awake",
+                              "Start", "OnEnable", "OnDisable", "OnDestroy"})
 
 
 #: методы IMGUI, которые выводят текст
@@ -502,7 +515,7 @@ def text_usage(dll: Path) -> TextUsage:
         meta = _Meta(Path(dll).read_bytes())
     except (OSError, ValueError, struct.error, IndexError):
         return res
-    for rva, _name in meta.methods:
+    for rva, method in meta.methods:
         if not rva:
             continue
         owners: List[Optional[str]] = []
@@ -517,11 +530,21 @@ def text_usage(dll: Path) -> TextUsage:
         for k, name in enumerate(calls):
             if name != "get_text":
                 continue
+            owner = owners[k]
+            # A MethodDef in the game assembly (e.g. a custom NGUI label)
+            # has no external owner. Don't count input fields or TextAssets.
+            if owner is not None and owner not in _TEXT_COMPONENTS:
+                continue
             window = calls[k + 1:k + 5]
             if "Concat" in window:
                 j = window.index("Concat")
-                if "set_text" in calls[k + 2 + j:k + 4 + j]:
+                start = k + 2 + j
+                if (owners[start - 1] == "String"
+                        and any(calls[i] == "set_text" and owners[i] == owner
+                                for i in range(start, min(start + 2, len(calls))))):
                     res.appends += 1
+                    if owner is not None and method in _UNITY_CALLBACKS:
+                        res.callback_appends += 1
             if calls[k + 1:k + 2] == ["get_Length"] and "set_maxVisibleCharacters" in calls:
                 res.length_reveals += 1
     return res

@@ -55,6 +55,34 @@ def _ssl_context() -> ssl.SSLContext:
 
 _CTX = _ssl_context()
 
+#: Сервера Сбера (GigaChat: api.giga.chat, ngw.devices.sberbank.ru) подписаны корневым сертификатом
+#: Минцифры, которого нет ни в Windows, ни в certifi: без него соединение не устанавливается вовсе.
+#: Этому корню программа доверяет только для доменов Сбера — остальные соединения его не видят.
+RU_ROOT_HOSTS = ("giga.chat", "sberbank.ru", "sber.ru")
+RU_ROOT_FILE = Path(__file__).resolve().parent / "resources" / "certs" / "russian_trusted_root_ca.pem"
+_RU_CTX: Optional[ssl.SSLContext] = None
+
+
+def _ru_root_host(url: str) -> bool:
+    from urllib.parse import urlparse
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    return any(host == h or host.endswith("." + h) for h in RU_ROOT_HOSTS)
+
+
+def _ctx_for(url: str) -> ssl.SSLContext:
+    """Сертификаты для адреса: обычные — везде, плюс корень Минцифры — только для доменов Сбера."""
+    global _RU_CTX
+    if not _ru_root_host(url):
+        return _CTX
+    if _RU_CTX is None:
+        ctx = _ssl_context()
+        try:
+            ctx.load_verify_locations(cadata=RU_ROOT_FILE.read_text(encoding="ascii"))
+        except (OSError, ssl.SSLError, ValueError) as exc:
+            log.warning("корневой сертификат Минцифры не загружен: %s", exc)
+        _RU_CTX = ctx
+    return _RU_CTX
+
 
 def _request(url: str, data: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None,
              method: Optional[str] = None) -> urllib.request.Request:
@@ -78,6 +106,8 @@ def _http_error(exc: urllib.error.HTTPError, url: str) -> NetError:
             detail = err
         elif isinstance(parsed, dict) and parsed.get("detail"):
             detail = str(parsed["detail"])
+        elif isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+            detail = parsed["message"]            # GigaChat: {"status": 401, "message": "Unauthorized"}
         elif isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
             e0 = parsed[0].get("error", {})
             detail = e0.get("message", body) if isinstance(e0, dict) else body
@@ -90,7 +120,7 @@ def _http_error(exc: urllib.error.HTTPError, url: str) -> NetError:
 def get_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 30) -> Any:
     try:
         with urllib.request.urlopen(_request(url, headers=headers), timeout=timeout,
-                                    context=_CTX) as resp:
+                                    context=_ctx_for(url)) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise _http_error(exc, url) from None
@@ -104,10 +134,22 @@ def post_json(url: str, payload: Any, headers: Optional[Dict[str, str]] = None,
               timeout: float = 120) -> Any:
     h = {"Content-Type": "application/json"}
     h.update(headers or {})
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return _post(url, json.dumps(payload, ensure_ascii=False).encode("utf-8"), h, timeout)
+
+
+def post_form(url: str, fields: Dict[str, str], headers: Optional[Dict[str, str]] = None,
+              timeout: float = 60) -> Any:
+    """POST формы (application/x-www-form-urlencoded) с ответом JSON — так выдаются токены OAuth."""
+    from urllib.parse import urlencode
+    h = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+    h.update(headers or {})
+    return _post(url, urlencode(fields).encode("ascii"), h, timeout)
+
+
+def _post(url: str, data: bytes, h: Dict[str, str], timeout: float) -> Any:
     try:
         with urllib.request.urlopen(_request(url, data=data, headers=h, method="POST"),
-                                    timeout=timeout, context=_CTX) as resp:
+                                    timeout=timeout, context=_ctx_for(url)) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         raise _http_error(exc, url) from None
@@ -382,6 +424,12 @@ def download(url, dest: Path, progress: Optional[ProgressFn] = None,
                        status=404 if all("HTTP" in s.dead for s in srcs) else 0)
     if info is None or not info.ranges or info.size < MULTI_MIN:
         alive = [s.url for s in srcs if not s.dead]
+        # A previous CDN may have supported ranges. Its sparse file is preallocated to
+        # the final length even if only a few bytes arrived. Never resume at stat().st_size.
+        if dest.with_name(dest.name + ".part.json").is_file():
+            size = expected_size or (info.size if info else 0)
+            sha = pinned if strict else (info.sha256 if info and info.sha256 else pinned)
+            return _whole_pinned(alive, dest, size, sha, progress, cancel, note, strict=strict)
         return _stream(alive, dest, progress, cancel, sha256 or (info.sha256 if info else ""), expected_size, retries,
                        strict)
     want_sha = info.sha256
@@ -391,7 +439,7 @@ def download(url, dest: Path, progress: Optional[ProgressFn] = None,
         want_sha = pinned
     elif want_sha and pinned and want_sha != pinned:
         log.info("на сервере новая версия файла (sha256 %s, программа знала %s)", want_sha, pinned)
-    return _segmented(srcs, info.size, want_sha, dest, progress, cancel, note, connections)
+    return _segmented(srcs, info.size, want_sha, dest, progress, cancel, note, connections, strict=strict)
 
 
 #: открытые прокси для файлов с GitHub — для тех, у кого github.com не открывается или режется.
@@ -409,7 +457,8 @@ def with_github_mirrors(urls: List[str]) -> List[str]:
 
 
 def _segmented(srcs: List[_Src], size: int, sha: str, dest: Path, progress: Optional[ProgressFn],
-               cancel: Optional[threading.Event], note: Callable[[str], None], connections: int) -> Path:
+               cancel: Optional[threading.Event], note: Callable[[str], None], connections: int,
+               strict: bool = False) -> Path:
     part = dest.with_name(dest.name + ".part")
     state_file = dest.with_name(dest.name + ".part.json")
     segs = _load_state(state_file, part, size, sha)
@@ -432,6 +481,7 @@ def _segmented(srcs: List[_Src], size: int, sha: str, dest: Path, progress: Opti
     lock = threading.Lock()
     stop = threading.Event()
     fatal: List[str] = []
+    whole_only = set()
     last_data = [time.monotonic()]
     started = time.monotonic()
 
@@ -512,6 +562,9 @@ def _segmented(srcs: List[_Src], size: int, sha: str, dest: Path, progress: Opti
                     raise _Dead("на сервере другая версия файла")
                 m = re.match(r"bytes\s+(\d+)-\d+/(\d+)", resp.headers.get("Content-Range") or "")
                 if resp.status != 206 or not m or int(m.group(1)) != start:
+                    if resp.status == 200:
+                        with lock:
+                            whole_only.add(src.url)
                     raise _Dead("сервер не отдаёт файл кусками")
                 if int(m.group(2)) != size:
                     raise _Dead("на сервере другой размер файла")
@@ -609,13 +662,15 @@ def _segmented(srcs: List[_Src], size: int, sha: str, dest: Path, progress: Opti
         t.start()
     last_save = last_report = 0.0
     stalled = False
+    # Архивы с известным хешем можно безопасно получить целиком. Не ждём пять минут без данных.
+    stall_limit = min(STALL_LIMIT, 2 * READ_TIMEOUT) if strict else STALL_LIMIT
     try:
         while any(t.is_alive() for t in threads):
             time.sleep(0.25)
             now = time.monotonic()
             if cancel is not None and cancel.is_set():
                 stop.set()
-            if now - last_data[0] > STALL_LIMIT:
+            if now - last_data[0] > stall_limit:
                 stalled = True
                 stop.set()
             if progress and now - last_report >= 0.25:
@@ -644,12 +699,16 @@ def _segmented(srcs: List[_Src], size: int, sha: str, dest: Path, progress: Opti
         log.info("отменено пользователем — скачанное сохранено")
         raise Cancelled()
     if left:
+        if strict and sha and (stalled or whole_only) and not any(t.is_alive() for t in threads):
+            urls = [s.url for s in srcs if not s.dead or s.url in whole_only]
+            if urls:
+                return _whole_pinned(urls, dest, size, sha, progress, cancel, note)
         reasons = "; ".join(f"{s.host}: {s.dead or s.last_error or 'нет ответа'}" for s in srcs)
         kept = (f"Скачанное сохранено ({_gb(done)} из {_gb(size)}) — нажмите «Скачать» ещё раз, загрузка "
                 f"продолжится с того же места.")
         if all(s.dead for s in srcs):
             raise NetError(f"Файл недоступен ни на одном сервере ({reasons}). {kept}")
-        what = f"{STALL_LIMIT // 60} минут нет данных ни с одного сервера" if stalled else "Загрузка прервалась"
+        what = f"{stall_limit:g} с нет данных ни с одного сервера" if stalled else "Загрузка прервалась"
         raise NetError(f"{what} ({reasons}). {kept}")
     if progress:
         progress(size, size)
@@ -731,8 +790,6 @@ def _finish(part: Path, dest: Path) -> None:
     """.part -> готовый файл (антивирус может пару секунд держать свежий файл — ждём)."""
     for attempt in range(10):
         try:
-            if dest.exists():
-                dest.unlink()
             os.replace(part, dest)
             return
         except PermissionError:
@@ -741,8 +798,49 @@ def _finish(part: Path, dest: Path) -> None:
             time.sleep(1)
 
 
+def _whole_pinned(urls: List[str], dest: Path, size: int, sha: str, progress: Optional[ProgressFn],
+                  cancel: Optional[threading.Event], note: Callable[[str], None], *,
+                  strict: bool = True) -> Path:
+    """Проба Range может работать даже там, где сами куски зависают (#17).
+
+    По одному обычному GET на источник. Разреженный .part не является префиксом файла:
+    сохраняем его и карту кусков до полной проверки отдельной загрузки.
+    """
+    import tempfile
+
+    errors = []
+    for url in urls:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        message = f"{_host(url)}: пробую скачать {dest.name} без Range"
+        log.info(message)
+        note(message)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            target = Path(tmp) / dest.name
+            try:
+                # У каждого источника чистый файл: _stream не пошлёт Range даже при повторе.
+                _stream([url], target, progress, cancel, sha, size, retries=0, strict=strict,
+                        whole=True)
+            except NetError as exc:
+                log.warning("%s: %s", message, exc)
+                errors.append(str(exc))
+                continue
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            _finish(target, dest)
+            for suffix in (".part", ".part.json"):
+                try:
+                    dest.with_name(dest.name + suffix).unlink(missing_ok=True)
+                except OSError as exc:
+                    log.warning("Временный файл %s%s не удалён: %s", dest.name, suffix, exc)
+            return dest
+    raise NetError(f"Не удалось скачать {dest.name} и без Range: " + "; ".join(errors)
+                   + ". Частичная загрузка сохранена для повтора.")
+
+
 def _stream(urls: List[str], dest: Path, progress: Optional[ProgressFn], cancel: Optional[threading.Event],
-            sha256: str, expected_size: int, retries: int, strict: bool = False) -> Path:
+            sha256: str, expected_size: int, retries: int, strict: bool = False,
+            whole: bool = False) -> Path:
     """Одним соединением (маленький файл или сервер без кусков): докачка, если сервер умеет,
     повторы, пока есть прогресс, источники по кругу. ``strict`` — ответ с другим размером (зеркало
     отдало страницу ошибки с кодом 200) не качается: берётся следующий источник."""
@@ -756,7 +854,10 @@ def _stream(urls: List[str], dest: Path, progress: Optional[ProgressFn], cancel:
         headers = {"Range": f"bytes={have}-"} if have else {}
         got = 0
         try:
-            with _opener().open(_request(url, headers=headers), timeout=READ_TIMEOUT * 2) as resp:
+            timeout = READ_TIMEOUT if whole else READ_TIMEOUT * 2
+            with _opener().open(_request(url, headers=headers), timeout=timeout) as resp:
+                if whole and resp.status != 200:
+                    raise NetError(f"ожидался полный ответ, получен HTTP {resp.status}")
                 if have and resp.status != 206:
                     have = 0  # сервер не умеет докачку — начинаем заново
                 length = int(resp.headers.get("Content-Length") or 0)
@@ -772,6 +873,8 @@ def _stream(urls: List[str], dest: Path, progress: Optional[ProgressFn], cancel:
                         chunk = resp.read(1 << 20)
                         if not chunk:
                             break
+                        if strict and expected_size and done + len(chunk) > expected_size:
+                            raise NetError("размер ответа превышает ожидаемый")
                         fh.write(chunk)
                         done += len(chunk)
                         got += len(chunk)
@@ -797,8 +900,10 @@ def _stream(urls: List[str], dest: Path, progress: Optional[ProgressFn], cancel:
                 k -= 1
         except NetError as exc:
             last_err = f"{_host(url)}: {exc}"
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
             last_err = f"{_host(url)}: {_reason(exc)}"
+        if whole:
+            raise NetError(last_err)
         fails = 0 if got >= 1 << 20 else fails + 1
         log.warning("%s: %s (скачано в попытке %s)", dest.name, last_err, _gb(got))
         if fails > retries * len(urls):

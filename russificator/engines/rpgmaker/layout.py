@@ -28,6 +28,48 @@ from typing import List, Optional
 from ...fonts import metrics
 
 
+_WAIT_CODE = re.compile(r"(?<!\\)\\[.!|^]")
+_WAIT_ROW = re.compile(r"(?:\\[.!|^][ \t]*)+")
+
+
+def wait_row(line: str) -> bool:
+    """A line containing only waits is an authored pause, not a soft wrap."""
+    return bool(_WAIT_ROW.fullmatch(line.strip()))
+
+
+def restore_wait_rows(original: List[str], text: str) -> str:
+    """Keep standalone waits on their own lines, including in pre-existing translations.
+
+    Match by order, never by a global substitution. An inline control may
+    be identical to a later standalone one. Do not manufacture missing codes.
+    """
+    if "\\" not in text or not any(wait_row(line) for line in original):
+        return text
+    codes = []
+    rows = []
+    for line in original:
+        start = len(codes)
+        codes.extend(_WAIT_CODE.findall(line))
+        if wait_row(line):
+            rows.append((start, len(codes), line.strip()))
+    translated = list(_WAIT_CODE.finditer(text))
+    if codes != [m[0] for m in translated]:
+        return text
+    result = text
+    for start, end, row in reversed(rows):
+        left, right = translated[start].start(), translated[end - 1].end()
+        if not wait_row(text[left:right]):
+            return text
+        before = result[:left].rstrip(" \t")
+        after = result[right:].lstrip(" \t")
+        if before and not before.endswith(("\r", "\n")):
+            before += "\n"
+        if after and not after.startswith(("\r", "\n")):
+            after = "\n" + after
+        result = before + row + after
+    return result
+
+
 @dataclass(frozen=True)
 class Box:
     width: float          # ширина строки текста без лица, px

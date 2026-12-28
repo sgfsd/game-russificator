@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from .glossary import match_case
 from .markup import has_words
@@ -72,6 +72,204 @@ def _is_key_token(token: str, columns: bool) -> bool:
     return columns or low in _KEEP or bool(_F_KEY_RE.match(low))
 
 
+# Game console reference tables. A function signature is strong evidence;
+# a bare identifier alone needs an indented, padded help row with a line end.
+# A two-column label such as "name    value" is still ordinary prose.
+_COMMAND = re.compile(
+    r"(?:\{\d{1,3}\})?(?P<indent>[ \t]*)[a-z][a-z0-9_.-]{0,47}"
+    r"(?P<args>\([a-zA-Z0-9_.:?,/ +\-]{0,80}\))?(?P<gap> {3,}|\t+)(?=\S)"
+)
+
+
+def _command_rows(text: str) -> List[Tuple[str, str, str]]:
+    if "   " not in text and "\t" not in text:
+        return []
+    found = False
+    rows = []
+    for line in text.splitlines(keepends=True):
+        match = _COMMAND.match(line)
+        if match and (match["args"] or (
+            match["indent"] and len(match["gap"]) >= 8 and line.endswith(("\r", "\n"))
+        )):
+            found = True
+            pos = match.end()
+        else:
+            pos = len(line) - len(line.lstrip())
+        end = max(pos, len(line.rstrip()))
+        rows.append((line[:pos], line[pos:end], line[end:]))
+    return rows if found else []
+
+
+def command_append(text: str) -> bool:
+    """A formatted prefix is the preceding table, including its last line break."""
+    return bool(re.match(r"^\{\d{1,3}\}[ \t]", text) and _command_rows(text))
+
+
+def has_command_table(texts: Iterable[str]) -> bool:
+    """Only change dialogue whitespace for distinct rows with signature evidence."""
+    signatures = set()
+    arguments = False
+    for text in texts:
+        if "\n" not in text and "\r" not in text:
+            continue
+        for start, label, _ in _command_rows(text):
+            if not label or not start.strip():
+                continue
+            signature = re.sub(r"^\{\d{1,3}\}", "", start).strip()
+            arguments |= "(" in signature
+            signatures.add(signature)
+            if arguments and len(signatures) >= 2:
+                return True
+    return False
+
+
+def assembled_tables(pairs: Dict[str, str]) -> Dict[str, str]:
+    """Exact dictionary entries for a caption and consecutively appended rows.
+
+    Require string-concatenation templates as well as the literal rows. Never
+    overwrite an explicit whole translation, guess a value or reorder a row.
+    """
+    derived: Dict[str, str] = {}
+    parts: List[str] = []
+    for text, value in pairs.items():
+        if (not value or not text.endswith("\n") or text.count("\n") != 1
+                or "{0}" + text not in pairs or not value.endswith("\n")
+                or value.count("\n") != 1 or "{" in text or "}" in text):
+            parts = []
+            continue
+        if text.rstrip().endswith(":") and has_words(text) and not _command_rows(text):
+            parts = [text]
+            continue
+        if not parts or not _command_rows(text) or commands_changed(text, value):
+            parts = []
+            continue
+        parts.append(text)
+        # Only emit bounded prefixes. The game's visible widget can be
+        # updated after each append. A standalone row is already in pairs.
+        if len(parts) > 64 or sum(map(len, parts)) > 2500:
+            parts = []
+            continue
+        if len(parts) < 3 or not has_command_table(parts):
+            continue
+        original = "".join(parts)
+        translated = "".join(pairs[p] for p in parts)
+        eol = "\r\n" if parts[0].endswith("\r\n") else "\n"
+        for prefix in ("", eol):
+            for keep_end in (True, False):
+                src = prefix + (original if keep_end else original.rstrip("\r\n"))
+                dst = prefix + (translated if keep_end else translated.rstrip("\r\n"))
+                if src not in pairs:
+                    derived.setdefault(src, dst)
+    return derived
+
+
+def fit_command_columns(source: str, translation: str) -> str:
+    """Borrow space from a shared gutter, at display time only.
+
+    The original table in a fixed-width font is our only length budget.
+    Never truncate, re-wrap or edit the command, prefix or its description.
+    """
+    if ("   " not in source or "\n" not in source or "\t" in source
+            or any(c in source + translation for c in "{}<>") or not has_command_table([source])):
+        return translation
+    from .lang import display_width
+
+    original = source.splitlines(keepends=True)
+    target = translation.splitlines(keepends=True)
+    if len(original) != len(target):
+        return translation
+    column = None
+    widths = []
+    for index, (src, dst) in enumerate(zip(original, target)):
+        match = _COMMAND.match(src)
+        if not match:
+            continue
+        if column is None:
+            column = match.end()
+        if (match.end() != column or not dst.startswith(src[:column])
+                or len(dst) <= column or dst[column].isspace()
+                or src[len(src.rstrip()):] != dst[len(dst.rstrip()):]):
+            return translation
+        widths.append((index, len(match["gap"]), display_width(src.rstrip()), display_width(dst.rstrip())))
+    if len(widths) < 2:
+        return translation
+    excess = max(w[3] for w in widths) - max(w[2] for w in widths)
+    shift = min(excess, min(w[1] for w in widths) - 3)
+    if shift > 0:
+        for index, *_ in widths:
+            row = target[index]
+            target[index] = row[:column - shift] + row[column:]
+    return "".join(target)
+
+
+_ID_CELL = re.compile(r"[ \t]*([A-Z]|\d{1,2}):[ \t]+([A-Z0-9][A-Z0-9_-]{3,31})[ \t]*")
+
+
+def _id_panel(text: str) -> Optional[Tuple[str, str, bool]]:
+    """Header + a block of opaque IDs, sometimes built after translating the header.
+
+    Do not classify ordinary answer choices as identifiers. Require at least
+    two distinct labels and alphanumeric codes. For letters alone require
+    a localized header and multiple equal-width, code-like values.
+    """
+    if ":" not in text or "\n" not in text:
+        return None
+    lines = text.splitlines()
+    if not 3 <= len(lines) <= 101 or not lines[0].rstrip().endswith(":") or not any(c.isalpha() for c in lines[0]):
+        return None
+    labels = set()
+    values = []
+    for line in lines[1:]:
+        cell = _ID_CELL.fullmatch(line)
+        if not cell or cell[1] in labels:
+            return None
+        labels.add(cell[1])
+        values.append(cell[2])
+    localized = bool(re.search("[А-Яа-яЁё]", lines[0]))
+    if not all(re.search("[A-Z]", v) and re.search("[0-9]", v) for v in values):
+        if (not localized or len(values) < 3 or not 6 <= len(values[0]) <= 32
+                or len(set(map(len, values))) != 1 or not any(re.search("[B-DF-HJ-NP-TV-Z]{5}", v) for v in values)):
+            return None
+    return lines[0], text[len(lines[0]):], localized
+
+
+def restore_id_panel(source: str, translated: str) -> str:
+    """Only the caption may change. Recover opaque data from the exact source."""
+    panel = _id_panel(source)
+    if not panel:
+        return translated
+    _, tail, localized = panel
+    if localized:
+        return source
+    heading = translated.splitlines()[0] if translated else ""
+    if not heading.rstrip().endswith(":") or not any(c.isalpha() for c in heading):
+        return source
+    return heading + tail
+
+
+def commands_changed(source: str, translation: str) -> bool:
+    """Check structural columns after translation, including fallback and old memory."""
+    if restore_id_panel(source, translation) != translation:
+        return True
+    rows = _command_rows(source)
+    if not rows:
+        return False
+    lines = translation.splitlines(keepends=True)
+    if len(lines) != len(rows):
+        return True
+    for (start, label, end), line in zip(rows, lines):
+        if not label or not has_words(label):
+            if line != start + label + end:
+                return True
+            continue
+        if not line.startswith(start) or not line.endswith(end):
+            return True
+        value = line[len(start):len(line) - len(end)]
+        if not value or value != value.strip():
+            return True
+    return False
+
+
 def plan(text: str) -> Optional[List[Tuple[bool, str]]]:
     """Разбор подсказки управления на куски (переводить ли, текст) или None, если это обычная строка.
 
@@ -79,6 +277,16 @@ def plan(text: str) -> Optional[List[Tuple[bool, str]]]:
     fixed = key_name(text)
     if fixed is not None:
         return [(False, fixed)]
+    panel = _id_panel(text)
+    if panel:
+        caption, tail, localized = panel
+        return [(False, text)] if localized else [(True, caption), (False, tail)]
+    rows = _command_rows(text)
+    if rows:
+        parts = []
+        for start, label, end in rows:
+            parts.extend(((False, start), (has_words(label), label), (False, end)))
+        return parts
     pieces = _GAP_RE.split(text)
     columns = [p for p in pieces[0::2] if has_words(p)]
     out: List[Tuple[bool, str]] = []
@@ -118,7 +326,7 @@ def assemble(pieces: List[Tuple[bool, str]], done: Dict[str, str]) -> Optional[s
             continue
         core = text.strip()
         tr = done.get(core)
-        if not tr or not tr.strip():
+        if not tr or not tr.strip() or ("\n" not in core and ("\n" in tr.strip() or "\r" in tr.strip())):
             return None
         out.append(text[: len(text) - len(text.lstrip())] + tr.strip() + text[len(text.rstrip()):])
     return "".join(out)
@@ -135,6 +343,8 @@ def stale(text: str, translation: str) -> bool:
     pieces = plan(text)
     if pieces is None or not translation:
         return False
+    if _command_rows(text) or _id_panel(text):
+        return commands_changed(text, translation)
     fixed = [p for translate, p in pieces if not translate and p.strip()]
     if not fixed:
         return False

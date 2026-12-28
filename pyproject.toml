@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "game-russificator"
-version = "2.6.0"
+version = "2.7.0-beta.2"
 description = "Универсальный авторусификатор PC-игр: Unity, Ren'Py, RPG Maker"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,6 +15,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Natural Language :: Russian",
     "Topic :: Games/Entertainment",
 ]
@@ -23,6 +24,7 @@ dependencies = [
     "pywebview>=6.0",          # окно программы (WebView2)
     "ctranslate2>=4.5",        # машинный перевод офлайн
     "sentencepiece>=0.2",
+    "lz4>=4.3",               # распаковка обычных блоков UnityFS в установщике
     "UnityPy>=1.25",           # чтение ассетов Unity, дорисовка кириллицы в шрифты
     "TypeTreeGeneratorAPI>=0.0.10",
     "numpy>=1.26",
@@ -32,6 +34,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyinstaller>=6.10"]
+# окно программы в Linux и на Steam Deck — Qt WebEngine (pip install -e .[linux])
+linux = ["PySide6>=6.8", "QtPy>=2.4"]
 
 [project.scripts]
 russificator = "russificator.cli:main"
@@ -43,7 +47,7 @@ russificator-gui = "russificator.ui.app:main"
 include = ["russificator*"]
 
 [tool.setuptools.package-data]
-russificator = ["resources/**/*", "ui/web/*"]
+russificator = ["resources/**/*", "ui/web/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

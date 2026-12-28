@@ -21,6 +21,7 @@ from . import paths
 DEFAULTS: Dict[str, Any] = {
     "game_dir": "",
     "mode": "machine",               # machine | local | cloud
+    "machine_model": "",             # машинный переводчик: hymt2-1.8b | opus | "" (выбрать самому)
     "local_model": "",               # id пресета локальной нейросети
     "local_gpu": True,               # использовать видеокарту (Vulkan)
     "local_custom_model": "",        # свой .gguf вместо пресета

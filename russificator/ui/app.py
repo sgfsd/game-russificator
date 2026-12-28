@@ -29,13 +29,39 @@ log = logging.getLogger("russificator.ui")
 WEB = Path(__file__).resolve().parent / "web"
 
 
+def _games_safe_mode(game: Path) -> bool:
+    from .games import safe_mode
+    return safe_mode(game)
+
+
 def _open_path(path: Path) -> None:
     if sys.platform == "win32":
         os.startfile(str(path))  # type: ignore[attr-defined]
     elif sys.platform == "darwin":
         subprocess.Popen(["open", str(path)])
     else:
-        subprocess.Popen(["xdg-open", str(path)])
+        _xdg_open(str(path))
+
+
+def _xdg_open(target: str) -> bool:
+    """Linux: открыть файл, папку или ссылку (в том числе steam://) программой системы."""
+    try:
+        subprocess.Popen(["xdg-open", target], env=paths.system_env(), stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def _open_url(url: str) -> None:
+    if sys.platform.startswith("linux") and _xdg_open(url):
+        return
+    webbrowser.open(url)
+
+
+#: Linux и Steam Deck: игра для Windows работает через Proton — запускает её Steam (или Heroic), не программа
+LINUX_EXE = ("Это игра для Windows — в Linux и на Steam Deck её запускает Steam (или Heroic) через Proton. "
+             "Запустите её там как обычно.")
 
 
 def _translator_title(translator_id: str) -> str:
@@ -43,7 +69,14 @@ def _translator_title(translator_id: str) -> str:
     kind, _, cache = translator_id.partition(":")
     name = cache.split(":", 1)[-1] if ":" in cache else cache
     if kind == "MachineTranslator":
-        return "машинный перевод"
+        if cache.startswith("mt:opus-"):
+            return "машинный перевод OPUS-MT"
+        if cache.startswith("mt:argos-en-ru-"):
+            version = cache[len("mt:argos-en-ru-"):]
+            return "машинный перевод Argos" + (" " + version if version != "unknown" else "")
+        return "машинный перевод (модель не записана)"
+    if kind == "HyMTTranslator":
+        return "машинный перевод Hy-MT2"
     if kind == "LocalTranslator":
         return f"нейросеть на ПК ({name})"
     if kind == "CloudTranslator":
@@ -72,6 +105,8 @@ class Api:
 
     def __init__(self) -> None:
         self._window = None
+        from .. import migrate
+        self._migrated = migrate.run()             # новая версия в новой папке — данные прошлой (issue #8)
         self._cfg = settings.load()
         settings.apply_data_dir(self._cfg)
         self._session_keys: Dict[str, str] = {}   # ключи, которые не просили запоминать
@@ -170,17 +205,41 @@ class Api:
             "saved_keys": {p: bool(v) for p, v in keys.items()},
             "providers": [{
                 "id": p.id, "title": p.title, "base_url": p.base_url, "model": p.default_model,
-                "key_url": p.key_url, "note": p.note, "needs_key": p.needs_key,
+                "key_url": p.key_url, "note": p.note, "needs_key": p.needs_key, "key_label": p.key_label,
             } for p in PROVIDERS.values()],
             "presets": self._presets(),
-            "machine": {"installed": machine.is_installed(), "size_mb": machine.installed_size_mb(),
-                        "download_mb": machine.APPROX_SIZE_MB},
+            "machine": self._machine_info(),
             "ram_gb": round(local_llm.total_ram_gb(), 1),
             "runtime_installed": local_llm.server_exe() is not None,
             "author": {"telegram": AUTHOR_TELEGRAM, "url": AUTHOR_CONTACT},
             "issues_url": f"{branding.GITHUB_URL}/issues",
             "data_dir": str(paths.app_home()),
+            "migrated": self._migrated or "",
+            "platform": sys.platform, "steamdeck": paths.is_steam_deck(),
+            "frozen": paths.is_frozen(), "in_steam": self._in_steam(),
         }
+
+    @staticmethod
+    def _in_steam() -> bool:
+        if sys.platform == "win32":
+            return False
+        from .. import steamdeck
+        return steamdeck.launched_by_steam()
+
+    def _machine_info(self) -> Dict[str, Any]:
+        """Машинный перевод: какой переводчик работает и что из двух скачано."""
+        from .. import net
+        from ..translation import hymt, local_llm, machine, machine_engine
+        p = hymt.PRESET
+        return {"installed": machine.is_installed(), "size_mb": machine.installed_size_mb(),
+                "download_mb": machine.APPROX_SIZE_MB, "engine": machine_engine(self._cfg),
+                "choice": self._cfg.get("machine_model") or "",
+                "hymt": {"id": p.id, "title": p.title, "size_gb": p.size_gb, "installed": hymt.installed(),
+                         "partial": 0 if hymt.installed() else net.partial_bytes(local_llm.model_path(p)),
+                         "runtime": local_llm.server_exe() is not None}}
+
+    def machine_info(self) -> Dict[str, Any]:
+        return self._machine_info()
 
     def _presets(self) -> List[Dict[str, Any]]:
         from .. import net
@@ -200,6 +259,40 @@ class Api:
         return {"ram_gb": round(local_llm.total_ram_gb(), 1), "gpus": gpus,
                 "gpu_known": local_llm.server_exe() is not None, "gpu_error": local_llm.gpu_probe_error(),
                 "recommended": local_llm.recommend_preset(vram_gb=vram if vram is not None else 0)}
+
+    def gpu_help(self) -> Dict[str, Any]:
+        """Для окна советов «нейросеть не запускается / видеокарта не видна»: что видит нейросеть, где её
+        движок (его указывают в настройках графики Windows) и журнал запуска."""
+        from ..translation import local_llm
+        exe = local_llm.server_exe()
+        log_file = paths.logs_dir() / "llama-server.log"
+        gpus = local_llm.gpu_devices() if exe is not None else []
+        return {"platform": sys.platform, "steamdeck": paths.is_steam_deck(),
+                "exe": str(exe) if exe else "", "log": str(log_file) if log_file.is_file() else "",
+                "gpus": gpus, "gpu_error": local_llm.gpu_probe_error(), "start_mode": local_llm.start_mode(),
+                "use_gpu": bool(self._cfg.get("local_gpu", True))}
+
+    def add_to_steam(self) -> Dict[str, Any]:
+        """Steam Deck и Linux: программа в библиотеке Steam (для игрового режима). Steam закрывается на
+        несколько секунд — иначе он перезапишет список при выходе."""
+        from .. import steamdeck
+        return dict(steamdeck.add_with_restart())
+
+    def open_system(self, what: str) -> Dict[str, Any]:
+        """Системные настройки для советов: «graphics» — настройки графики Windows (какой видеокарте
+        отдавать программу), «devices» — Диспетчер устройств."""
+        if sys.platform != "win32":
+            return {"ok": False, "error": "Есть только в Windows."}
+        try:
+            if what == "graphics":
+                os.startfile("ms-settings:display-advancedgraphics")  # type: ignore[attr-defined]
+            elif what == "devices":
+                subprocess.Popen(["mmc.exe", "devmgmt.msc"], creationflags=0x08000000)
+            else:
+                return {"ok": False, "error": f"неизвестно: {what}"}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True}
 
     def bug_report(self) -> Dict[str, Any]:
         """Отчёт об ошибке для issue на GitHub (markdown): версия, система, железо, способ перевода,
@@ -227,9 +320,15 @@ class Api:
                 how += " (свой адрес)"
             ready = "да" if self._key(cfg.get("cloud_provider") or "") or (prov and not prov.needs_key) else "нет ключа"
         else:
+            from ..translation import HYMT, hymt, machine_engine
             how = "машинный переводчик"
-            model = "OPUS-MT en→ru" if machine.big_installed() else "Argos en→ru"
-            ready = "да" if machine.is_installed() else "нет"
+            if machine_engine(cfg) == HYMT:
+                model = "Hy-MT2 1.8B (llama.cpp)"
+                ready = "да" if hymt.installed() else "нет"
+                ready += "" if hw["gpu_known"] else ", llama.cpp не установлен"
+            else:
+                model = "OPUS-MT en→ru" if machine.big_installed() else "Argos en→ru"
+                ready = "да" if machine.is_installed() else "нет"
         live = self._live_call("/status", timeout=0.3)
         facts: Dict[str, Any] = {
             "system": {
@@ -345,7 +444,7 @@ class Api:
         return res[0] if res else None
 
     def open_url(self, url: str) -> None:
-        webbrowser.open(url)
+        _open_url(url)
 
     def open_folder(self, path: str) -> None:
         p = Path(path)
@@ -398,14 +497,32 @@ class Api:
         from ..core.package import can_export
         exportable, why = can_export(p)
         backup = GameBackup(p)
-        intact = backup.check()[0] if backup.exists else True
+        intact = (backup.check()[0] and not backup.pending) if backup.exists else True
         return {"ok": True, "path": str(p), "moved_from": moved,
                 "engine": det.engine_name or plugin.title, "confidence": det.confidence,
                 "details": det.details, "notes": det.notes, "name": p.name,
                 "russified": backup.exists, "intact": intact, "progress": progress,
+                "interrupted": backup.exists and backup.pending,
                 "engine_id": plugin.engine_id, "live": bool(plugin.supports_live),
                 "can_export": exportable, "export_reason": why,
-                "from_package": bool((backup.info or {}).get("package"))}
+                "from_package": bool((backup.info or {}).get("package")),
+                "safe_mode": _games_safe_mode(p), "safe_supported": bool(plugin.supports_safe_mode)}
+
+    def safe_mode_set(self, path: str, on: bool) -> Dict[str, Any]:
+        """«Безопасный режим» игры: перевод — на экране (словарь), а строки, по которым игра что-то ищет
+        (ключи, имена объектов, условия событий), в данных остаются английскими. Запоминается для игры и
+        действует со следующей русификации (готовые строки берутся из памяти)."""
+        from ..core.pipeline import project_dir, remember_safe_mode
+        p = Path(path)
+        try:
+            plugin, _ = russificator.detect_engine(p)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+        if on and not plugin.supports_safe_mode:
+            return {"ok": False, "error": "У этого движка нет безопасного режима: перевод и так ставится словарём "
+                                          "на экране, данные игры не меняются."}
+        remember_safe_mode(project_dir(p), bool(on))
+        return {"ok": True, "safe_mode": bool(on)}
 
     # ---------- загрузки ----------
 
@@ -432,37 +549,45 @@ class Api:
             note = (lambda m: self._emit({"type": "download", "task": task, "note": m, "final": True}))
             try:
                 local_llm.install_runtime(report, self._cancel, notes=note)
-                local_llm.install_model(local_llm.PRESET_BY_ID[preset_id], report, self._cancel, notes=note)
+                local_llm.install_model(preset, report, self._cancel, notes=note)
                 self._emit({"type": "download", "task": task, "done": True, "final": True,
                             "message": "Модель установлена"})
             except Exception as exc:  # noqa: BLE001
                 log.warning("загрузка %s не удалась: %s", task, exc)
-                partial = net.partial_bytes(local_llm.model_path(local_llm.PRESET_BY_ID[preset_id]))
+                partial = net.partial_bytes(local_llm.model_path(preset))
                 self._emit({"type": "download", "task": task, "error": _err(exc), "final": True,
                             "cancelled": exc.__class__.__name__ == "Cancelled", "partial": partial,
-                            "log": str(net.download_log()),
-                            "urls": local_llm.PRESET_BY_ID[preset_id].urls})
+                            "log": str(net.download_log()), "urls": preset.urls})
+        preset = local_llm.find_preset(preset_id)
+        if preset is None:
+            return {"ok": False, "error": "Неизвестная модель."}
         return self._run_task("download", work)
 
     def import_local_model(self, preset_id: str) -> Dict[str, Any]:
-        """Поставить модель из .gguf, скачанного вручную (браузером, у друга, с флешки)."""
+        """Поставить из файла, скачанного вручную (браузером, у друга, с флешки): модель .gguf или архив
+        llama.cpp (.zip/.tar.gz) — если GitHub из программы не открывается, а модель уже есть или скачается."""
         import webview
         from ..translation import local_llm
-        preset = local_llm.PRESET_BY_ID.get(preset_id)
+        preset = local_llm.find_preset(preset_id)
         if preset is None:
             return {"ok": False, "error": "Неизвестная модель."}
-        res = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=("Модель GGUF (*.gguf)",
-                                                                                   "Все файлы (*.*)"))
+        res = self._window.create_file_dialog(webview.FileDialog.OPEN, file_types=(
+            "Модель GGUF или архив llama.cpp (*.gguf;*.zip;*.tar.gz)", "Все файлы (*.*)"))
         if not res:
             return {"ok": False}
         src = Path(res[0])
+        runtime_archive = src.name.lower().endswith((".zip", ".tar.gz", ".tgz"))
 
         def work():
             task = f"local:{preset_id}"
             report = (lambda m, f=None: self._emit({"type": "download", "task": task, "message": m, "fraction": f}))
             try:
-                local_llm.import_model(preset, src, report, self._cancel)
                 note = (lambda m: self._emit({"type": "download", "task": task, "note": m, "final": True}))
+                if runtime_archive:
+                    local_llm.import_runtime(src, report)
+                    local_llm.install_model(preset, report, self._cancel, notes=note)
+                else:
+                    local_llm.import_model(preset, src, report, self._cancel)
                 local_llm.install_runtime(report, self._cancel, notes=note)
                 self._emit({"type": "download", "task": task, "done": True, "final": True,
                             "message": "Модель установлена"})
@@ -489,8 +614,10 @@ class Api:
                   else "Машинный переводчик (Argos en→ru)",
                   "installed": machine.is_installed(),
                   "bytes": sum(_dir_size(d) for d in machine.model_dirs())}]
-        for p in local_llm.PRESETS:
-            items.append({"kind": "local", "id": p.id, "title": p.title, "installed": local_llm.model_installed(p),
+        from ..translation import hymt
+        for p in [hymt.PRESET, *local_llm.PRESETS]:
+            title = f"Машинный переводчик {p.title} (33 языка)" if p is hymt.PRESET else p.title
+            items.append({"kind": "local", "id": p.id, "title": title, "installed": local_llm.model_installed(p),
                           "bytes": _dir_size(local_llm.model_path(p)) if local_llm.model_installed(p) else 0,
                           "download_gb": p.size_gb})
         items.append({"kind": "runtime", "id": "llama.cpp", "title": "llama.cpp (движок нейросети)",
@@ -505,8 +632,8 @@ class Api:
             return {"ok": False, "error": "Сначала дождитесь окончания текущей операции."}
         if kind == "machine":
             machine.remove()
-        elif kind == "local" and model_id in local_llm.PRESET_BY_ID:
-            local_llm.remove_model(local_llm.PRESET_BY_ID[model_id])
+        elif kind == "local" and local_llm.find_preset(model_id) is not None:
+            local_llm.remove_model(local_llm.find_preset(model_id))
         elif kind == "runtime":
             shutil.rmtree(local_llm.runtime_dir(), ignore_errors=True)
             shutil.rmtree(local_llm.runtime_dir().with_name("llama.cpp-cpu"), ignore_errors=True)
@@ -546,6 +673,9 @@ class Api:
             opts["api_key"] = self._key(opts.get("cloud_provider", ""), (options or {}).get("api_key", ""))
         try:
             translator = create_translator(mode, opts, Path(game).name)
+            src = proj.meta.get("source_lang") or "en"
+            if not translator.supports(src) and (alt := getattr(translator, "for_language", None)):
+                translator = alt(src) or translator
         except Exception:  # noqa: BLE001 — не настроен (нет ключа, модели): ошибку покажет сам запуск
             return {"ask": False}
         new = f"{type(translator).__name__}:{translator.cache_id}"
@@ -573,8 +703,10 @@ class Api:
             try:
                 translator = create_translator(mode, opts, Path(game).name)
                 from ..core.pipeline import describe_found
+                safe = options.get("safe_mode")
                 pipeline = Pipeline(translator, PipelineOptions(font_path=Path(font) if font else None,
-                                                                reuse_translations=bool(options.get("reuse"))),
+                                                                reuse_translations=bool(options.get("reuse")),
+                                                                safe_mode=None if safe is None else bool(safe)),
                                     on_event=self._emit, cancel=self._cancel)
                 result = pipeline.run(Path(game))
                 self._library.refresh_status(game)
@@ -587,9 +719,10 @@ class Api:
                 "type": "run_finished", "final": True, "success": result.success, "cancelled": result.cancelled,
                 "engine": result.engine_title, "errors": result.errors, "warnings": result.warnings,
                 "instructions": result.instructions, "injected": result.injected, "game": game,
-                "live": result.live,
+                "live": result.live, "launch_options": result.launch_options,
                 "stats": {"total": result.total_lines, "translated": result.translated_lines,
                           "failed": result.failed_lines, "skipped": result.skipped_lines,
+                          "static_strings": result.static_strings, "pending": result.pending_lines,
                           "memory": result.from_memory, "unique": result.found.get("unique", 0),
                           "words": result.found.get("words", 0), "files": result.found.get("files", 0)},
                 "found": describe_found(result.found) if result.found else "",
@@ -636,7 +769,18 @@ class Api:
         from .. import updates
         info = updates.check(self._cfg, russificator.__version__, force=bool(force))
         settings.save(self._cfg)
+        info["one_click"] = sys.platform != "win32" and paths.is_frozen()
         return info
+
+    def update_now(self) -> Dict[str, Any]:
+        """Linux и Steam Deck: поставить новую версию установщиком и закрыть программу (он откроет новую)."""
+        from .. import updates
+        if self._task is not None and self._task.is_alive():
+            return {"ok": False, "error": "Дождитесь окончания текущей операции."}
+        res = updates.linux_update(dict(self._cfg.get("update_latest") or {}))
+        if res.get("ok"):
+            threading.Timer(1.5, lambda: os._exit(0)).start()
+        return res
 
     # ---------- живой перевод (оверлей поверх любой игры) ----------
 
@@ -856,9 +1000,11 @@ class Api:
         from .. import library as lib
         from ..engines.unity import xunity
         game = Path(path)
+        if not (appid and appid.isdigit()) and sys.platform != "win32":
+            appid = lib.steam_appid_for(game)
         if appid and appid.isdigit():
             try:
-                webbrowser.open(f"steam://rungameid/{appid}")
+                _open_url(f"steam://rungameid/{appid}")
                 return {"ok": True}
             except Exception:  # noqa: BLE001
                 pass
@@ -876,6 +1022,8 @@ class Api:
         exe = exe or lib.main_exe(game)
         if exe is None:
             return {"ok": False, "error": "Не найден .exe игры — запустите её вручную."}
+        if sys.platform != "win32" and exe.suffix.lower() == ".exe":
+            return {"ok": False, "error": LINUX_EXE}
         try:
             subprocess.Popen([str(exe)], cwd=str(exe.parent))
         except OSError as exc:
@@ -1048,6 +1196,8 @@ class Api:
 
     def launch_game(self, path: str = "") -> Dict[str, Any]:
         game = Path(path or self._cfg.get("game_dir", ""))
+        if sys.platform != "win32":
+            return self.play_game(str(game))
         exe = self._game_exe(game) if game.is_dir() else None
         if exe is None:
             return {"ok": False, "error": "Не найден .exe игры — запустите её вручную."}
@@ -1059,6 +1209,8 @@ class Api:
 
     def desktop_shortcut(self, path: str = "") -> Dict[str, Any]:
         """Ярлык на рабочем столе: игра сразу с живым переводом (режим --play)."""
+        if sys.platform != "win32":
+            return {"ok": False, "error": "Живой перевод поверх игры пока есть только в Windows."}
         from ..core import launcher
         game = Path(path or self._cfg.get("game_dir", ""))
         if not game.is_dir():
@@ -1183,9 +1335,14 @@ def _err(exc: Exception) -> str:
 def _fresh_webview_cache(storage: Path) -> None:
     """Интерфейс всегда открывается по одному адресу (pywebview: 127.0.0.1:42001), и WebView2 может
     показать закэшированные страницы прошлой версии программы. После обновления кэш сбрасывается."""
+    import hashlib
     import shutil
     stamp = storage / "ui-version.txt"
-    current = f"{russificator.__version__} {int((WEB / 'app.js').stat().st_mtime) if (WEB / 'app.js').is_file() else 0}"
+    # index.html собранного интерфейса ссылается на файлы с хэшем в имени: закэшированная старая
+    # страница искала бы файлы, которых уже нет, — сравниваем по её содержимому
+    index = WEB / "index.html"
+    ui = hashlib.sha1(index.read_bytes()).hexdigest()[:12] if index.is_file() else "0"
+    current = f"{russificator.__version__} {ui}"
     try:
         if stamp.read_text(encoding="utf-8") == current:
             return
@@ -1214,12 +1371,51 @@ def _setup_logging() -> None:
 
 
 def _message(title: str, text: str) -> None:
-    """Сообщение без окна программы (оно не открылось): стандартное окно Windows."""
+    """Сообщение без окна программы (оно не открылось): стандартное окно Windows, в Linux — zenity/kdialog."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        import shutil
+        for cmd in (["zenity", "--error", "--no-wrap", f"--title={title}", f"--text={text}"],
+                    ["kdialog", "--title", title, "--error", text]):
+            if shutil.which(cmd[0]):
+                try:
+                    subprocess.run(cmd, timeout=600, env=paths.system_env())
+                    return
+                except (OSError, subprocess.SubprocessError):
+                    continue
+    print(f"{title}: {text}", file=sys.stderr)
+
+
+def _linux_gui() -> str:
+    """Окно в Linux и на Steam Deck: Qt WebEngine (PySide6 в сборке программы — системный WebKit не нужен).
+
+    В игровом режиме Deck (gamescope) окна приложений идут через XWayland — Qt сразу берёт его. Под root
+    (WSL, контейнеры) Chromium внутри Qt не запускает песочницу — тогда она выключается."""
+    os.environ.setdefault("QT_API", "pyside6")
+    if os.environ.get("XDG_CURRENT_DESKTOP", "").lower() == "gamescope" or os.environ.get("GAMESCOPE_WAYLAND_DISPLAY"):
+        os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+    # окно белое, если видеоускорение Chromium не работает (WSL: «ZINK: failed to choose pdev») — тогда
+    # страница рисуется процессором; вручную — RUSSIFICATOR_NO_GPU=1 (действие в меню приложений)
+    if os.environ.get("RUSSIFICATOR_NO_GPU") or _is_wsl():
+        flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+        if "--disable-gpu" not in flags:
+            os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (flags + " --disable-gpu").strip()
+    return "qt"
+
+
+def _is_wsl() -> bool:
     try:
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)
-    except Exception:  # noqa: BLE001
-        print(f"{title}: {text}", file=sys.stderr)
+        return "microsoft" in Path("/proc/version").read_text(errors="replace").lower()
+    except OSError:
+        return False
 
 
 NO_WEBVIEW2 = (
@@ -1244,6 +1440,19 @@ def _web_engine() -> str:
         return ""
 
 
+def _web_mimetypes() -> None:
+    """Типы файлов интерфейса для локального сервера окна.
+
+    Интерфейс (frontend/, собран Vite) грузится модулями, а WebView2 не выполнит модуль, если сервер
+    назовёт .js «text/plain». Python берёт типы из реестра Windows, где .js у некоторых перепрописан
+    редакторами и средами разработки, — задаём правильные сами."""
+    import mimetypes
+    for ext, kind in ((".js", "text/javascript"), (".mjs", "text/javascript"), (".css", "text/css"),
+                      (".woff2", "font/woff2"), (".woff", "font/woff"), (".svg", "image/svg+xml"),
+                      (".json", "application/json")):
+        mimetypes.add_type(kind, ext)
+
+
 def _selftest(blocked: Optional[str] = None) -> int:
     """Проверка сборки без окна: все компоненты импортируются, ресурсы на месте.
 
@@ -1253,13 +1462,17 @@ def _selftest(blocked: Optional[str] = None) -> int:
     lines = [f"version {russificator.__version__}"]
     ok = blocked is None
     lines.append("ok   unblock" if ok else f"FAIL unblock: {blocked}")
-    for mod in ("webview", "ctranslate2", "sentencepiece", "UnityPy", "numpy", "PIL",
-                "UnityPy.helpers.TypeTreeGenerator", "russificator.engines.unity.plugin",
-                "russificator.engines.renpy.plugin", "russificator.engines.rpgmaker.plugin",
-                "russificator.core.package", "russificator.library", "russificator.overlay.service",
-                "russificator.overlay.ocr", "russificator.overlay.vision", "russificator.overlay.words",
-                "russificator.overlay.pipeline", "russificator.overlay.paddle", "onnxruntime",
-                "ctranslate2.converters", "yaml", "clr"):
+    windows = sys.platform == "win32"
+    common = ("webview", "ctranslate2", "sentencepiece", "UnityPy", "numpy", "PIL",
+              "UnityPy.helpers.TypeTreeGenerator", "russificator.engines.unity.plugin",
+              "russificator.engines.renpy.plugin", "russificator.engines.rpgmaker.plugin",
+              "russificator.core.package", "russificator.library", "russificator.translation.hymt",
+              "russificator.steamdeck", "ctranslate2.converters", "yaml")
+    # живой перевод (оверлей, распознавание) — только Windows; в Linux окно — Qt WebEngine
+    only = ("russificator.overlay.service", "russificator.overlay.ocr", "russificator.overlay.vision",
+            "russificator.overlay.words", "russificator.overlay.pipeline", "russificator.overlay.paddle",
+            "onnxruntime", "clr") if windows else ("webview.platforms.qt", "PySide6.QtWebEngineWidgets")
+    for mod in common + only:
         try:
             __import__(mod)
             lines.append(f"ok   {mod}")
@@ -1267,11 +1480,12 @@ def _selftest(blocked: Optional[str] = None) -> int:
             ok = False
             lines.append(f"FAIL {mod}: {exc}")
     try:                                      # нейросетевое распознавание живого перевода запускается
-        import numpy as np
-        from ..overlay import paddle
-        eng = paddle.PaddleOcr(gpu=False)
-        eng.recognize_array(np.full((64, 256, 4), 255, np.uint8))
-        lines.append("ok   ocr engine (PP-OCRv5)")
+        if windows:
+            import numpy as np
+            from ..overlay import paddle
+            eng = paddle.PaddleOcr(gpu=False)
+            eng.recognize_array(np.full((64, 256, 4), 255, np.uint8))
+            lines.append("ok   ocr engine (PP-OCRv5)")
     except Exception as exc:  # noqa: BLE001
         ok = False
         lines.append(f"FAIL ocr engine: {exc}")
@@ -1283,7 +1497,8 @@ def _selftest(blocked: Optional[str] = None) -> int:
                        ("unity plugin", (resources / "unity" / "Russificator.Unity.dll").is_file()),
                        ("unity plugin il2cpp", (resources / "unity" / "Russificator.Unity.IL2CPP.dll").is_file()),
                        ("rpgmaker plugin", (resources / "rpgmaker" / "Russificator.js").is_file()),
-                       ("ocr script", (resources / "overlay" / "ocr.ps1").is_file()),
+                       ("ocr script", (resources / "overlay" / "ocr.ps1").is_file() or not windows),
+                       ("russian root ca", (resources / "certs" / "russian_trusted_root_ca.pem").is_file()),
                        ("installer", (resources / "installer" / "RussificatorSetup.exe").is_file()
                         or not paths.is_frozen())):
         ok &= good
@@ -1304,6 +1519,7 @@ def run(argv=None) -> int:
     игры (его запускает плагин русификатора внутри игры).
     """
     argv = list(argv or [])
+    gui = _linux_gui() if sys.platform.startswith("linux") else None   # Qt выбирается до первого импорта
     # архив скачан из интернета: без этого .NET (окно, распознавание) не загрузится
     from .. import unblock
     blocked = unblock.ensure_unblocked()
@@ -1312,6 +1528,10 @@ def run(argv=None) -> int:
     if "--overlay" in argv:
         from ..overlay.service import run as run_overlay
         return run_overlay(argv)
+    if "--add-to-steam" in argv:                # установщик для Steam Deck: программа в библиотеке Steam
+        from .. import steamdeck
+        i = argv.index("--add-to-steam")
+        return steamdeck.main(argv[i + 1:i + 2])
     for flag in ("--play", "--serve"):
         if flag in argv:
             i = argv.index(flag)
@@ -1342,10 +1562,11 @@ def run(argv=None) -> int:
                                                 "в Internet Explorer")
         _message("Русификатор игр — нужен компонент WebView2", NO_WEBVIEW2)
         return 1
+    _web_mimetypes()
     api = Api()
     window = webview.create_window(
         f"Русификатор игр {russificator.__version__}", url=str(WEB / "index.html"), js_api=api,
-        width=1180, height=800, min_size=(960, 660), background_color="#0d0f14")
+        width=1180, height=800, min_size=(960, 660), background_color="#050506")
     api._bind(window)
 
     # остановить перевод/загрузку; локальный сервер нейросети умрёт вместе с программой
@@ -1355,10 +1576,19 @@ def run(argv=None) -> int:
     storage = paths.sub("webview")
     _fresh_webview_cache(storage)
     try:
+        kw: Dict[str, Any] = {"gui": gui} if gui else {}
+        icon = Path(__file__).resolve().parents[1] / "resources" / "icon.png"
+        if gui and icon.is_file():
+            kw["icon"] = str(icon)
         webview.start(debug=bool(os.environ.get("RUSSIFICATOR_DEBUG")), http_server=True,
-                      storage_path=str(storage), private_mode=False)
+                      storage_path=str(storage), private_mode=False, **kw)
     except Exception as exc:  # noqa: BLE001
         logging.getLogger("russificator").exception("окно программы не открылось")
+        if sys.platform != "win32":
+            _message("Русификатор игр — окно не открылось",
+                     f"{exc}\n\nОкну нужен Qt WebEngine из сборки программы: переустановите программу установщиком "
+                     f"и запустите снова.\n\nПодробности — в журнале: {paths.logs_dir() / 'russificator.log'}")
+            return 1
         _message("Русификатор игр — окно не открылось",
                  f"{exc}\n\nЧаще всего помогает установить (или обновить) «Microsoft Edge WebView2 Runtime» с "
                  "сайта Microsoft и .NET Framework 4.8, затем запустить программу снова.\n\n"

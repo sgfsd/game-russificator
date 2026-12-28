@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from pathlib import Path
@@ -64,16 +65,25 @@ class Entry:
     # Примечания плагина (например, "не трогать теги {w}", форматирование).
     notes: Dict[str, Any] = field(default_factory=dict)
 
+    def previous_layout(self) -> Optional[str]:
+        """Allow an engine-declared older wrapping only for identical words at the same key."""
+        old = self.notes.get("previous_layout")
+        if isinstance(old, str) and old and self.target_key and old.split() == self.source.split():
+            return old
+        return None
+
     def dedup_key(self) -> str:
         """Ключ дедупликации: одинаковые строки не переводятся дважды."""
         ctx = self.speaker or ""
         return hashlib.sha1(f"{ctx}\x00{self.source}".encode("utf-8")).hexdigest()
 
     def to_dict(self) -> Dict[str, Any]:
-        d = asdict(self)
-        d["kind"] = self.kind.value
-        d["status"] = self.status.value
-        return d
+        # то же, что asdict (тест сверяет), но в несколько раз быстрее: проект сохраняется по ходу перевода,
+        # и у игры на полмиллиона строк asdict занимал большую часть сохранения
+        return {"id": self.id, "source": self.source, "kind": self.kind.value, "status": self.status.value,
+                "translation": self.translation, "speaker": self.speaker, "scene": self.scene,
+                "neighbors": _plain(self.neighbors), "max_length": self.max_length,
+                "target_key": self.target_key, "notes": _plain(self.notes)}
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Entry":
@@ -81,6 +91,27 @@ class Entry:
         d["kind"] = TextKind(d.get("kind", TextKind.OTHER.value))
         d["status"] = EntryStatus(d.get("status", EntryStatus.NEW.value))
         return cls(**d)
+
+
+_SCALARS = (str, int, float, bool, type(None))
+
+
+def _plain(obj: Any) -> Any:
+    """Копия значения, как её делает ``dataclasses.asdict``: словари, списки и кортежи — новые, строки и
+    числа — как есть."""
+    if type(obj) in _SCALARS:
+        return obj
+    if isinstance(obj, dict):
+        return type(obj)((_plain(k), _plain(v)) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)) and not hasattr(obj, "_fields"):
+        return type(obj)(_plain(v) for v in obj)
+    return asdict(_Box(obj))["v"]
+
+
+@dataclass
+class _Box:
+    """Редкое значение (датакласс, именованный кортеж…) — копируется самим ``asdict``."""
+    v: Any
 
 
 @dataclass
@@ -135,11 +166,26 @@ class TranslationProject:
             "forced_glossary": self.forced_glossary,
             "warnings": self.warnings,
             "errors": self.errors,
-            "entries": [e.to_dict() for e in self.entries],
         }
-        tmp = self.project_file.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(self.project_file)
+        # Keep the same JSON object, but never materialize all entry dictionaries,
+        # the entire Unicode document and an encoded copy at the same time.
+        encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+        file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                           dir=self.work_dir, prefix=".project-", suffix=".tmp",
+                                           delete=False)
+        tmp = Path(file.name)
+        try:
+            with file:
+                file.write(encoder.encode(data)[:-1])
+                file.write(',"entries":[\n')
+                for i, entry in enumerate(self.entries):
+                    if i:
+                        file.write(",\n")
+                    file.write(encoder.encode(entry.to_dict()))
+                file.write("\n]}\n")
+            tmp.replace(self.project_file)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, work_dir: Path) -> "TranslationProject":
@@ -159,22 +205,87 @@ class TranslationProject:
     def add_entry(self, entry: Entry) -> None:
         self.entries.append(entry)
 
-    def merge_translations(self, old: "TranslationProject") -> int:
+    def merge_translations(self, old: "TranslationProject", *, manual_only: bool = False) -> int:
         """Перенести готовые переводы из прошлого проекта (по адресу и тексту строки).
 
         Игра могла обновиться: новые строки останутся NEW, изменённые —
         переведутся заново, а всё прежнее переводить повторно не нужно.
         """
-        done = {(e.target_key, e.source): e for e in old.entries
-                if e.translation and e.status in (EntryStatus.TRANSLATED, EntryStatus.APPROVED)}
+        # Several speakers or widgets may share the same runtime string key. Never let
+        # the last occurrence overwrite a previous edit, or leak to another role.
+        def address(e: Entry, text: str):
+            key = (e.target_key, text, e.kind, e.speaker)
+            if self.engine == "renpy" and e.kind in (TextKind.DIALOGUE, TextKind.NARRATION):
+                # The runtime key hashes only the text. A manual answer at one
+                # statement is not an edit to all other uses of that phrase.
+                return key + (e.scene, e.notes.get("line"))
+            return key
+
+        def block_address(e: Entry, text: str):
+            block = e.notes.get("renpy_block")
+            if (self.engine == "renpy" and e.kind in (TextKind.DIALOGUE, TextKind.NARRATION)
+                    and isinstance(block, str) and block):
+                return (e.target_key, text, e.kind, e.speaker, block)
+            return None
+
+        done, blocks = {}, {}
+        ambiguous = set()
+        for e in old.entries:
+            if not e.translation or e.status not in (EntryStatus.TRANSLATED, EntryStatus.APPROVED):
+                continue
+            if manual_only and not (e.notes.get("edited") or e.notes.get("official")):
+                continue
+            # The current extraction is authoritative for a built-in layer. An old
+            # layer may have been removed, changed or mislabelled by an earlier run.
+            if (self.engine == "renpy" and str(e.notes.get("official") or "").startswith("tl/")
+                    and not e.notes.get("edited")):
+                continue
+            key = address(e, e.source)
+            if self.engine == "renpy" and key in done and done[key].translation != e.translation:
+                ambiguous.add(key)
+            if key not in done or e.notes.get("edited"):
+                done[key] = e
+            block = block_address(e, e.source)
+            if block is not None:
+                prior = blocks.get(block, e)
+                blocks[block] = e if prior and prior.translation == e.translation else None
+
+        def previous(e: Entry, text: str):
+            block = block_address(e, text)
+            if block is not None and block in blocks:
+                return blocks[block]
+            key = address(e, text)
+            if key in ambiguous:
+                return None
+            prior = done.get(key)
+            if prior is not None and block is not None and block_address(prior, text) not in (None, block):
+                return None
+            return prior
+
+        same_language = (self.meta.get("source_lang") or "en") == (old.meta.get("source_lang") or "en")
         n = 0
         for e in self.entries:
-            prev = done.get((e.target_key, e.source))
-            if prev is not None and e.status == EntryStatus.NEW:
+            prev = previous(e, e.source)
+            if prev is None and (older := e.previous_layout()):
+                prev = previous(e, older)
+            if prev is None:
+                continue
+            manual = prev.notes.get("edited")
+            if prev.notes.get("official") and e.notes.get("rejected_official") and not manual:
+                continue
+            if e.status == EntryStatus.NEW or (manual and e.notes.get("official") and not e.notes.get("edited")):
+                if not manual and not same_language:
+                    continue
                 e.translation = prev.translation
                 e.status = prev.status
+                if manual:
+                    e.notes.pop("official", None)
+                for flag in ("edited", "official", "translation_origin", "term_context", "fallback_translator"):
+                    if flag in prev.notes and not (flag == "official" and manual):
+                        e.notes[flag] = prev.notes[flag]
                 n += 1
-        self.glossary.update(old.glossary)
+        if same_language and not manual_only:
+            self.glossary.update(old.glossary)
         self.forced_glossary.update(old.forced_glossary)
         return n
 

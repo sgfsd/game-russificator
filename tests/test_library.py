@@ -175,6 +175,28 @@ def test_games_status_and_live_count(tmp_path, monkeypatch):
     assert games.russified_dirs() == [str(root)]
 
 
+def test_interrupted_injection_is_not_called_russian(tmp_path, monkeypatch):
+    """Программу закрыли посреди внедрения перевода: «Мои игры» показывали «Игра на русском», хотя шрифты не
+    поставились. Теперь до снимка в конце русификация «не закончена» и перевод ставится заново."""
+    monkeypatch.setenv("RUSSIFICATOR_HOME", str(tmp_path / "home"))
+    from russificator import paths
+    paths.set_home(None)
+    from russificator.core.backup import GameBackup
+    from russificator.ui import games
+    root = _unity(tmp_path / "G")
+    b = GameBackup(root)
+    (root / "BepInEx").mkdir()
+    b.track_new(root / "BepInEx")
+    b.begin()                                         # внедрение началось, программу закрыли
+    st = games.status(root)
+    assert st["russified"] and st["interrupted"] and st["intact"] is False
+    assert GameBackup(root).pending
+    b = GameBackup(root)
+    b.snapshot({"translator": "x", "translated": 1, "total": 1})   # дописали
+    st = games.status(root)
+    assert st["intact"] and not st["interrupted"] and not GameBackup(root).pending
+
+
 def test_rollback_refreshes_library_card(tmp_path, monkeypatch):
     """После отката запись игры перечитывается с диска целиком (старые поля не остаются) и окну
     уходит событие game_status — карточка и список обновляются без ручного обновления. Игра,
@@ -265,3 +287,90 @@ def test_find_root_does_not_climb_into_a_game_holding_other_games(tmp_path):
     assert library.find_root(other) == other
     assert library.find_root(other / "Happy Cat Tavern_Data" / "Managed") == other
     assert library.find_root(games) == games                  # сама папка — тоже игра (EverybodyMustDie)
+
+
+def test_registry_scan_does_not_hang_on_slow_disks(monkeypatch, tmp_path):
+    """Issue #6: «Установлена в Windows» читалась 27 минут — папка на зависшем диске отвечает десятки секунд.
+    Теперь сетевые пути пропускаются, а каждая папка проверяется не дольше нескольких секунд."""
+    import time
+    from russificator import library
+    game = tmp_path / "Game"
+    (game / "Game_Data").mkdir(parents=True)
+    (game / "UnityPlayer.dll").write_bytes(b"x")
+    slow = tmp_path / "Slow"
+    slow.mkdir()
+    entries = {"a": {"InstallLocation": str(slow), "DisplayName": "Slow"},
+               "b": {"InstallLocation": r"\nas\games\X", "DisplayName": "Net"},
+               "c": {"InstallLocation": str(game), "DisplayName": "Good Game"}}
+    monkeypatch.setattr(library, "_reg_subkeys", lambda hive, sub: list(entries) if "WOW" not in sub and hive == "HKLM" else [])
+    monkeypatch.setattr(library, "_reg_values", lambda hive, sub: entries[sub.rsplit("\\", 1)[-1]])
+    monkeypatch.setattr(library, "_drives", lambda: [Path(str(tmp_path)[:3])])
+    real = library._registry_engine
+
+    def engine(p):
+        if p == slow:
+            time.sleep(5)                                      # «спящий» диск
+        return real(p)
+    monkeypatch.setattr(library, "_registry_engine", engine)
+    monkeypatch.setattr(library, "REGISTRY_PATH_TIMEOUT", 0.3)
+    t = time.monotonic()
+    found = list(library.registry_games())
+    assert time.monotonic() - t < 2
+    assert [g.title for g in found] == ["Good Game"]
+
+
+def _vdf_entry(index: str, name: str, exe: str, tag: str = "") -> bytes:
+    """Запись shortcuts.vdf так, как её пишет Steam (двоичный VDF)."""
+    import struct
+    s = lambda k, v: b"\x01" + k.encode() + b"\x00" + v.encode() + b"\x00"   # noqa: E731
+    i = lambda k, v: b"\x02" + k.encode() + b"\x00" + struct.pack("<i", v)   # noqa: E731
+    tags = b"\x00tags\x00" + (s("0", tag) if tag else b"") + b"\x08"
+    return (b"\x00" + index.encode() + b"\x00" + i("appid", -123456) + s("AppName", name) + s("Exe", f'"{exe}"')
+            + s("StartDir", '"/x"') + s("icon", "") + i("IsHidden", 0) + i("LastPlayTime", 1700000000) + tags + b"\x08")
+
+
+def test_steam_shortcut_added_without_touching_others(tmp_path):
+    """Steam Deck: программа в библиотеке Steam (игровой режим). Чужие ярлыки (эмуляторы) остаются байт в байт,
+    повторная установка обновляет свой ярлык, а не плодит второй; AppID — как считает Steam."""
+    from russificator import steamdeck
+    vdf = tmp_path / "shortcuts.vdf"
+    original = b"\x00shortcuts\x00" + _vdf_entry("0", "RetroArch", "/usr/bin/retroarch", "favorite") + b"\x08\x08"
+    vdf.write_bytes(original)
+    assert steamdeck.dump(steamdeck.parse(original)) == original
+    assert steamdeck.add_shortcut(vdf, "/home/deck/Applications/Russificator/Russificator", "/home/deck/Applications/Russificator") == "added"
+    data = vdf.read_bytes()
+    assert data.startswith(original[:-2]) and (tmp_path / "shortcuts.vdf.bak").read_bytes() == original
+    root = steamdeck.parse(data)
+    items = dict(steamdeck._get(root, "shortcuts"))
+    assert set(items) == {"0", "1"} and steamdeck._get(items["1"], "AppName") == steamdeck.APP_NAME
+    assert steamdeck.add_shortcut(vdf, "/home/deck/Applications/Russificator/Russificator", "/x") == "updated"
+    assert len(steamdeck._get(steamdeck.parse(vdf.read_bytes()), "shortcuts")) == 2
+    assert steamdeck.shortcut_appid('"/a"', "B") & 0x80000000
+    vdf.write_bytes(b"\x00shortcuts\x00\x09broken")
+    with pytest.raises(steamdeck.VdfError):
+        steamdeck.add_shortcut(vdf, "/x/Russificator", "/x")
+    assert vdf.read_bytes() == b"\x00shortcuts\x00\x09broken"                 # битый файл не тронут
+    empty = tmp_path / "new" / "shortcuts.vdf"
+    assert steamdeck.add_shortcut(empty, "/x/Russificator", "/x") == "added" and empty.is_file()
+
+
+def test_linux_steam_library_and_appid(tmp_path, monkeypatch):
+    """Linux и Steam Deck: Steam в ~/.local/share/Steam, игры — и на карте памяти (libraryfolders.vdf); AppID
+    находится по папке игры (игру выбрали папкой)."""
+    from russificator import library
+    monkeypatch.setattr(library.sys, "platform", "linux")
+    monkeypatch.setattr(library.Path, "home", classmethod(lambda cls: tmp_path))
+    root = tmp_path / ".local" / "share" / "Steam"
+    sd = tmp_path / "sdcard"
+    for lib, appid, folder in ((root, "100", "Game One"), (sd, "200", "Game Two")):
+        apps = lib / "steamapps"
+        (apps / "common" / folder).mkdir(parents=True)
+        (apps / f"appmanifest_{appid}.acf").write_text(
+            f'"AppState"\n{{\n "appid" "{appid}"\n "name" "{folder}"\n "installdir" "{folder}"\n}}\n', encoding="utf-8")
+    (root / "steamapps" / "libraryfolders.vdf").write_text(
+        f'"libraryfolders"\n{{\n "0" {{ "path" "{root}" }}\n "1" {{ "path" "{sd}" }}\n}}\n', encoding="utf-8")
+    assert library.steam_root() == root.resolve()
+    games = {g.title: g.appid for g in library.steam_games()}
+    assert games == {"Game One": "100", "Game Two": "200"}
+    assert library.steam_appid_for(sd / "steamapps" / "common" / "Game Two") == "200"
+    assert library.steam_appid_for(tmp_path / "elsewhere") == ""

@@ -115,7 +115,48 @@ def fix_script_type_index() -> None:
 
     cls.from_reader = classmethod(from_reader)
     cls.write = write
+    _guard_failing_scripts(cls)
     _patched = True
+
+
+def _script_key(obj):
+    """Скрипт MonoBehaviour в его файле: свой номер объекта (Unity 5) или его тип в таблице типов."""
+    own = (getattr(obj.assets_file, "_russificator_script_index", None) or {}).get(obj.path_id)
+    if own is not None:
+        return ("i", own)
+    st = obj.serialized_type
+    return ("t", id(st)) if st is not None else None
+
+
+def _guard_failing_scripts(cls) -> None:
+    """Скрипт, объект которого по построенной структуре не прочитался, — сразу ошибка для следующих его
+    объектов. Структура не подходит к данным — и чтение тянется до упора (массивы «длиной» в мусорное
+    число), около 4 с на объект: Loser (Unity 6000.4) — 206 таких объектов из первой тысячи, извлечение
+    текста шло около часа, внедрение — больше двух (issue #6). Объекты такого скрипта разбираются
+    запасным путём (сырые строки), как и раньше, только без ожидания. Ведётся в самом файле ассетов: у
+    другой игры свои скрипты."""
+    orig = cls.read_typetree
+
+    def read_typetree(self, nodes=None, wrap=False, check_read=True):
+        st = self.serialized_type
+        env = getattr(self.assets_file, "environment", None)
+        # только структура от генератора по сборкам игры: своя структура файла не «тянется», а без
+        # генератора ошибка — не приговор скрипту (генератор могут подключить позже)
+        if (nodes is not None or getattr(self, "class_id", None) != 114 or (st is not None and st.node is not None)
+                or getattr(env, "typetree_generator", None) is None):
+            return orig(self, nodes, wrap, check_read)
+        key = _script_key(self)
+        bad = self.assets_file.__dict__.setdefault("_russificator_bad_scripts", set())
+        if key is not None and key in bad:
+            raise ValueError("структура этого скрипта не подходит к данным (уже проверено)")
+        try:
+            return orig(self, nodes, wrap, check_read)
+        except Exception:
+            if key is not None:
+                bad.add(key)
+            raise
+
+    cls.read_typetree = read_typetree
 
 
 def own_files(env) -> list:

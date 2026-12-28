@@ -47,8 +47,94 @@ _STRONG_TEXT_KEY = re.compile(r"(?:text|name|label|vocab|caption|title|message|m
                               re.I)
 #: настройка «надпись: команда, надпись: команда» (порядок меню): правая часть — идентификатор
 _CONFIG_PAIRS = re.compile(r"^\s*[^:,]+:\s*[A-Za-z_$][\w=.$-]*(?:\s*,\s*[^:,]+:\s*[A-Za-z_$][\w=.$-]*)+\s*$")
-_CODE_VALUE = re.compile(r"[;{}]|=>|\bfunction\b|\bthis\.|\$game|\$data|\bvar\b|\blet\b|\bconst\b|\breturn\b|"
-                         r"Math\.|\|\||&&|===?|!==?|\w+\(.*\)$")
+#: значение — код, а не надпись. Слова «return», «let», «var» есть и в обычной речи («return to the
+#: office», «let me in»), поэтому считаются кодом только вместе с его синтаксисом
+_CODE_VALUE = re.compile(r"[{}]|(?m:^[^\n]*(?:=|\w\()[^\n]*;[ \t]*(?://[^\n]*)?$)|=>|"
+                         r"\bfunction\b\s*[\w$]*\s*\(|\bthis\.|\$game|\$data|"
+                         r"\b(?:var|let|const)\s+[A-Za-z_$][\w$]*\s*(?:=|;|$)|\breturn\b[^.!?\n]*;|\breturn\s*$|"
+                         r"Math\.|\|\||&&|===?|!==?|[\w$\])]\.[A-Za-z_$][\w$]*\(.*\)\s*$|^\s*[\w$]+\(.*\)\s*$")
+
+
+#: плагины VisuStella (MZ) дописывают к имени параметра его тип: «text:json», «HelpDesc:str», «id:num»
+_TYPE_SUFFIX = re.compile(r"\s*:\s*(str|json|num|eval|func|struct|arraystr|arrayjson|arraynum|arrayeval|arrayfunc|"
+                          r"arraystruct)\s*$", re.I)
+_TEXT_TYPES = {"str", "json", "arraystr", "arrayjson"}
+#: управляющие коды текста RPG Maker и плагинов: \C[2], \FS[16], \FontChange<Komika>, \{, \!
+_ESCAPE = re.compile(r"\\[A-Za-z]+(?:\[[^\]\n]*\]|<[^>\n]*>)?|\\[^A-Za-z\s]")
+
+
+_IDENTIFIER = re.compile(r"(?:Id|ID|Key|Symbol|_(?i:id|key|symbol))\d*$")
+_SECTION = re.compile(r"(?m)^[ \t]*/\*(?:~struct~([^:\s]+))?:[ \t]*\r?$")
+_DIRECTIVE = re.compile(r"(?m)^[ \t]*\*[ \t]*@(\w+)[ \t]*(.*)$")
+_STRUCT = re.compile(r"struct<([^<>\s]+)>(\[\])?")
+
+
+def identifier_key(key: str) -> bool:
+    """Word boundaries alone miss suffixes in camelCase and snake_case keys."""
+    return bool(_IDENTIFIER.search(_TYPE_SUFFIX.sub("", key or "").strip()))
+
+
+def editor_labels(code: str) -> dict:
+    """Resolve RPG Maker editor declarations without executing plugin code.
+
+    A dictionary of player-visible vocabulary is not a license to translate
+    every string parameter. Retain struct references and explicit labels only.
+    """
+    declarations = {}
+    for header in _SECTION.finditer(code):
+        stop = code.find("*/", header.end())
+        if stop < 0:
+            break
+        scope = header[1] or ""
+        fields = []
+        current = None
+        for directive in _DIRECTIVE.finditer(code, header.end(), stop):
+            name, value = directive[1], directive[2].strip()
+            if name == "param":
+                current = {"name": value}
+                fields.append(current)
+            elif name in ("command", "arg", "help"):
+                current = None
+            elif current is not None and name in ("parent", "desc", "type"):
+                current[name] = value
+        for spec in fields:
+            key = spec["name"]
+            typ = spec.get("type", "")
+            struct = _STRUCT.fullmatch(typ)
+            target = None
+            if struct:
+                target = (struct[1], bool(struct[2]))
+            elif (typ in ("", "string", "text") and (typ or key.endswith(":str"))
+                  and (re.fullmatch(r"vocabulary|labels|terms|messages|vocab", spec.get("parent", ""), re.I)
+                       or re.match(r"(?:vocabulary|(?:label|text) (?:displayed|shown))\b", spec.get("desc", ""), re.I))):
+                target = True
+            # Conflicting declarations cannot establish a type.
+            if declarations.setdefault((scope, key), target) != target:
+                declarations[scope, key] = None
+    return declarations
+
+
+def declared_label(declarations: dict, path: List[str]) -> bool:
+    """Follow the exact parameter path, including arrays of JSON-encoded structs."""
+    parts = [v for v in path if v != "{json}"]
+    scope, i = "", 0
+    while i < len(parts):
+        key = parts[i]
+        target = declarations.get((scope, key))
+        i += 1
+        if target is True:
+            return (i == len(parts) and not identifier_key(key)
+                    and not _NOT_TEXT_KEY.search(_TYPE_SUFFIX.sub("", key))
+                    and not _SETTING_KEY.search(key)
+                    and (not _TYPE_SUFFIX.search(key) or key.endswith(":str")))
+        if not target:
+            return False
+        scope, array = target
+        if array:
+            if i == len(parts) or not re.fullmatch(r"\[\d+\]", parts[i]):
+                return False
+            i += 1
+    return False
 
 
 def is_text(key: str, value: str) -> bool:
@@ -56,15 +142,25 @@ def is_text(key: str, value: str) -> bool:
     v = value.strip()
     if not v or len(v) > 1000 or v.lower() in ("true", "false", "null", "none", "auto"):
         return False
-    if not key or not _TEXT_KEY.search(key) or _NOT_TEXT_KEY.search(key) or _SETTING_KEY.search(key):
+    typed = _TYPE_SUFFIX.search(key or "")
+    if typed:
+        if typed.group(1).lower() not in _TEXT_TYPES:
+            return False              # число, формула или код — тип назван самим плагином
+        key = key[:typed.start()]     # имя без типа: «json» в «text:json» — не признак служебного поля
+    if (not key or identifier_key(key) or not _TEXT_KEY.search(key)
+            or _NOT_TEXT_KEY.search(key) or _SETTING_KEY.search(key)):
         return False
     if v.lower() in _FLAG_VALUES and not _STRONG_TEXT_KEY.search(key):
         return False                  # «Show Gold Window» = «no»: плагин сравнивает == "yes"
     if _CONFIG_PAIRS.match(v):
         return False                  # «Quit: toTitle, Save: save» — порядок меню, а не надпись
-    if _CODE_VALUE.search(v) or looks_technical(v) or re.fullmatch(r"[\d\s.,%+\-*/#()]+", v):
+    if _CODE_VALUE.search(v):
         return False
-    return looks_translatable(v)
+    # коды оформления («\FontChange<Komika>\FS[16]Anju») — не текст: судим по тому, что увидит игрок
+    bare = _ESCAPE.sub(" ", v).strip() if "\\" in v else v
+    if not bare or looks_technical(bare) or re.fullmatch(r"[\d\s.,%+\-*/#()]+", bare):
+        return False
+    return looks_translatable(bare)
 
 
 def walk(value: Any, path: List[str]) -> Iterator[Tuple[List[str], str]]:
@@ -77,6 +173,15 @@ def walk(value: Any, path: List[str]) -> Iterator[Tuple[List[str], str]]:
             except ValueError:
                 parsed = None
             if isinstance(parsed, (dict, list)):
+                yield from walk(parsed, path + ["{json}"])
+                return
+        elif len(v) > 2 and v[0] == '"' and v[-1] == '"' and value == v:
+            # параметр MZ вида «заметка» (многострочный текст) — строка JSON внутри строки: "\"Привет\\nмир\""
+            try:
+                parsed = json.loads(v)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, str) and parsed.strip():
                 yield from walk(parsed, path + ["{json}"])
                 return
         yield path, value

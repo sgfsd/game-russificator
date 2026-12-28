@@ -6,7 +6,7 @@
     russificator.run_russification(game_dir, mode, …) -> PipelineResult
 """
 
-__version__ = "2.6.0"
+__version__ = "2.7.0-beta.2"
 
 from .translation import AUTHOR_CONTACT, AUTHOR_TELEGRAM, create_translator  # noqa: E402,F401
 

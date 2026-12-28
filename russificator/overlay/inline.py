@@ -44,6 +44,12 @@ class Patch:
     y: int
     image: object                           # PIL RGBA, непрозрачная заплатка с русским текстом
     style: dict = field(default_factory=dict)
+    #: слои заплатки (того же размера, что ``image``) — чтобы переносить перевод за надписью,
+    #: когда сцена движется (:func:`russificator.overlay.anchor.place`): где стёрты буквы оригинала,
+    #: где сами буквы и русский текст отдельно, на прозрачном
+    hole: object = None
+    ink: object = None
+    text: object = None
 
 
 # ------------------------------------------------------------------ шрифты
@@ -671,6 +677,7 @@ def render_item(frame, fw: int, fh: int, item: Item, book: Optional[StyleBook] =
     grow_l = min(side_l, max(0, -tx))
     grow_r = min(side_r, max(0, tx + layer.width - img.width))
     grow_b = min(free, max(0, ty + layer.height - img.height))
+    crop_w, crop_h = img.width, img.height
     if grow_l or grow_r or grow_b:
         around = arr[y0:y1 + grow_b, x0 - grow_l:x1 + grow_r, 2::-1]
         canvas = Image.fromarray(np.ascontiguousarray(around), "RGB").convert("RGBA")
@@ -682,8 +689,16 @@ def render_item(frame, fw: int, fh: int, item: Item, book: Optional[StyleBook] =
     ty = max(0, min(img.height - layer.height, ty))
     img.alpha_composite(layer, (tx, ty))
     _only_changed(img, arr[y0:y0 + img.height, x0:x0 + img.width, 2::-1])
+    gl = img.width - crop_w - (grow_r if img.width > crop_w else 0)
+    hole_l = np.zeros((img.height, img.width), bool)
+    ink_l = np.zeros_like(hole_l)
+    hole_l[:crop_h, gl:gl + crop_w] = hole
+    ink_l[:crop_h, gl:gl + crop_w] = st["mask"] & inner
+    text_l = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    text_l.alpha_composite(layer, (tx, ty))
     return Patch(x0, y0, img, {"block": block, "bold": bold, "fg": st["fg"], "bg": st["bg"], "size": size,
-                               "centered": centered, "ink": round(ink_h, 1), "outline": st["edge"]})
+                               "centered": centered, "ink": round(ink_h, 1), "outline": st["edge"]},
+                 hole=hole_l, ink=ink_l, text=text_l)
 
 
 def _only_changed(img, was) -> None:

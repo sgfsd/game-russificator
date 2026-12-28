@@ -47,6 +47,11 @@ LLAMA_PINS = {
     "bin-win-vulkan-x64.zip": ("55058706491ecc2a33c0bb3d24400ebda341965d89bfa4b975dc9c68e7f37d35", 32126894),
     "bin-win-cpu-x64.zip": ("b6776a3bfd46ac027d177782e80260c196ed069698e9a80c5d2c4bf62eb7a219", 18560059),
     "bin-win-cpu-arm64.zip": ("b4d004f40bb56ef1318409c08cbaea4b64658efc43b77de50d5da2f26ecb5599", 12034418),
+    # Linux (Steam Deck): сборки под Ubuntu, видеокарта через Vulkan (у Deck — драйвер RADV из SteamOS)
+    "bin-ubuntu-vulkan-x64.tar.gz": ("0a29372770497ec5450be009a09f21284c578944bb366979d7636ae54a2e4871", 30597508),
+    "bin-ubuntu-x64.tar.gz": ("e595f4cf393b3c9846a19bea6cf4bc24ae97982aecd7042de92de99c0ed320bd", 16997684),
+    "bin-ubuntu-vulkan-arm64.tar.gz": ("fa17fb11004d5a8f7ca10f24c60e9d80d839053040aad17d5a1a6cae06e58af6", 24419476),
+    "bin-ubuntu-arm64.tar.gz": ("ff574b9e0a0ff26b7ad12a7e7534886ba03c80dd5de12a3244be323487afbe5d", 13599067),
 }
 
 
@@ -62,6 +67,7 @@ class ModelPreset:
     description: str
     size: int = 0        # точный размер файла, байт
     sha256: str = ""     # контрольная сумма файла (та же на всех зеркалах)
+    mirror_repo: str = ""  # репозиторий на ModelScope, если он называется иначе, чем на Hugging Face
 
     @property
     def url(self) -> str:
@@ -71,7 +77,7 @@ class ModelPreset:
     def urls(self) -> List[str]:
         """Один и тот же файл в двух местах: Hugging Face и его зеркало ModelScope (Alibaba) —
         у кого-то не открывается или душится один сервер, загрузка идёт с другого."""
-        return [self.url, f"https://www.modelscope.cn/models/{self.repo}/resolve/master/{self.file}"]
+        return [self.url, f"https://www.modelscope.cn/models/{self.mirror_repo or self.repo}/resolve/master/{self.file}"]
 
 
 PRESETS: List[ModelPreset] = [
@@ -90,6 +96,14 @@ PRESETS: List[ModelPreset] = [
                 6975879296, "93567e57a8fe10b23569b9d9ec38cd005deedf71e29477c421a4b83f418a538b"),
 ]
 PRESET_BY_ID = {p.id: p for p in PRESETS}
+
+
+def find_preset(preset_id: str) -> Optional[ModelPreset]:
+    """Модель GGUF по id: нейросети на ПК и машинный переводчик Hy-MT2 (у него тот же движок и загрузка)."""
+    if preset_id in PRESET_BY_ID:
+        return PRESET_BY_ID[preset_id]
+    from . import hymt
+    return hymt.PRESET if preset_id == hymt.PRESET.id else None
 
 
 # ---------- оборудование ----------
@@ -162,12 +176,24 @@ _LAYERS_OFF = {"DISABLE_VK_LAYER_VALVE_steam_overlay_1": "1", "DISABLE_VK_LAYER_
 def runtime_env(no_layers: bool = False) -> Dict[str, str]:
     """Окружение для llama.cpp: без включённых снаружи слоёв Vulkan; ``no_layers`` — и без всех
     встраиваемых (загрузчик Vulkan 1.3.234+: ``VK_LOADER_LAYERS_DISABLE``)."""
-    env = {k: v for k, v in os.environ.items()
+    env = {k: v for k, v in paths.system_env().items()
            if not k.upper().startswith(("ENABLE_VK_LAYER", "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE"))}
     env.update(_LAYERS_OFF)
+    extra = linux_libs_dir()
+    if extra is not None:
+        # libgomp.so.1 (OpenMP) нужен движку llama.cpp для Linux; в минимальных системах (WSL, контейнеры) его нет
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(p for p in (str(extra), env.get("LD_LIBRARY_PATH", "")) if p)
     if no_layers:
         env["VK_LOADER_LAYERS_DISABLE"] = "~implicit~"
     return env
+
+
+def linux_libs_dir() -> Optional[Path]:
+    """Linux-сборка: папка с системными библиотеками для llama.cpp, которых может не быть в системе."""
+    if not sys.platform.startswith("linux"):
+        return None
+    d = paths.bundle_dir() / "llama-libs"
+    return d if d.is_dir() else None
 
 
 #: коды аварийного завершения Windows (NTSTATUS) — что сказать человеку
@@ -202,7 +228,7 @@ def cpu_runtime_exe() -> Optional[Path]:
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
     for f in exe.parent.iterdir():
-        name = f.name.lower()
+        name = f.name.lower().removeprefix("lib")          # Linux: libggml-vulkan.so
         if not f.is_file() or name.startswith(("ggml-vulkan", "ggml-cuda", "ggml-hip", "ggml-sycl", "ggml-opencl")):
             continue
         try:
@@ -302,13 +328,70 @@ def _release_urls() -> List[Tuple[str, str, int]]:
 MANUAL_RUNTIME = ("Можно поставить вручную: скачайте с github.com/{repo}/releases/tag/{build} файл "
                   "llama-{build}-bin-win-vulkan-x64.zip (без видеокарты или если с ним вылетает — "
                   "llama-{build}-bin-win-cpu-x64.zip) и распакуйте в папку «{dir}» так, чтобы в ней "
-                  "лежал llama-server.exe. Потом нажмите «Скачать» ещё раз — программа найдёт его сама.")
+                  "лежал llama-server.exe. Потом нажмите «Скачать» ещё раз — программа найдёт его сама. "
+                  "Или нажмите «Установить из файла» и выберите скачанный архив — распакует программа.")
+
+
+def _unpack_runtime(archive: Path) -> Optional[Path]:
+    """Распаковать архив llama.cpp в папку программы (старая сборка заменяется, только если в архиве есть
+    llama-server). Возвращает путь к llama-server или None."""
+    target = runtime_dir()
+    tmp = target.with_name("llama.cpp.tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    try:
+        if zipfile.is_zipfile(archive):
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(tmp)
+        else:
+            with tarfile.open(archive) as t:
+                t.extractall(tmp, filter="data")
+    except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise TranslatorError(f"Архив llama.cpp не распаковывается: {exc}") from None
+    name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+    if not any(p.is_file() for p in tmp.rglob(name)):
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
+    shutil.rmtree(target, ignore_errors=True)
+    tmp.rename(target)
+    exe = server_exe()
+    if exe is not None and sys.platform != "win32":
+        for f in exe.parent.iterdir():
+            if f.is_file() and not f.suffix:
+                f.chmod(0o755)
+    return exe
+
+
+def import_runtime(src: Path, status: StatusFn = _noop) -> Path:
+    """Поставить llama.cpp из архива, скачанного вручную (GitHub не открывается из программы, но открылся в
+    браузере или через VPN). Архив проверенной сборки сверяется по SHA-256; архив другой сборки
+    принимается, если в нём есть llama-server для этой системы."""
+    src = Path(src)
+    if not src.is_file():
+        raise TranslatorError(f"Файл не найден: {src}")
+    if not (zipfile.is_zipfile(src) or tarfile.is_tarfile(src)):
+        raise TranslatorError("Это не архив llama.cpp — выберите скачанный .zip (llama-…-bin-win-vulkan-x64.zip).")
+    pin = next((v for s, v in LLAMA_PINS.items() if src.name == f"llama-{LLAMA_BUILD}-{s}"), None)
+    if pin is not None:
+        status("Проверка архива llama.cpp…", None)
+        h = hashlib.sha256()
+        with src.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != pin[0]:
+            raise TranslatorError("Архив llama.cpp скачан не до конца или повреждён — скачайте его ещё раз.")
+    status("Распаковка llama.cpp…", None)
+    exe = _unpack_runtime(src)
+    if exe is None:
+        raise TranslatorError("В архиве нет llama-server для этой системы — нужен архив "
+                              f"«{_asset_suffixes()[0]}» со страницы github.com/{LLAMA_REPO}/releases.")
+    return exe
 
 
 def install_runtime(status: StatusFn = _noop, cancel: Optional[threading.Event] = None, notes=None) -> Path:
     if server_exe() is not None:
         return server_exe()
-    target = runtime_dir()
     last_error: Optional[Exception] = None
     for url, sha, size in _release_urls():
         archive = paths.tools_dir() / url.rsplit("/", 1)[-1]
@@ -326,26 +409,16 @@ def install_runtime(status: StatusFn = _noop, cancel: Optional[threading.Event] 
             last_error = exc
             continue
         status("Распаковка llama.cpp…", None)
-        tmp = target.with_name("llama.cpp.tmp")
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
-        if archive.suffix == ".zip":
-            with zipfile.ZipFile(archive) as z:
-                z.extractall(tmp)
-        else:
-            with tarfile.open(archive) as t:
-                t.extractall(tmp, filter="data")
-        archive.unlink(missing_ok=True)
-        shutil.rmtree(target, ignore_errors=True)
-        tmp.rename(target)
-        exe = server_exe()
+        try:
+            exe = _unpack_runtime(archive)
+        except TranslatorError as exc:
+            last_error = exc
+            continue
+        finally:
+            archive.unlink(missing_ok=True)
         if exe is None:
             last_error = RuntimeError("в архиве нет llama-server")
             continue
-        if sys.platform != "win32":
-            for f in exe.parent.iterdir():
-                if f.is_file() and not f.suffix:
-                    f.chmod(0o755)
         return exe
     raise TranslatorError(f"Не удалось скачать llama.cpp: {last_error}. "
                           + MANUAL_RUNTIME.format(repo=LLAMA_REPO, build=LLAMA_BUILD, dir=runtime_dir()))
@@ -460,6 +533,12 @@ def _fmt_eta(seconds: float) -> str:
 _START_MODE = ""
 
 
+def start_mode() -> str:
+    """Как запустилась нейросеть в этот раз ("" — ещё не запускалась): "cpu" при включённой видеокарте —
+    с видеокартой она падала (окно советов это показывает)."""
+    return _START_MODE
+
+
 class ServerCrashed(TranslatorError):
     """llama-server завершился, не успев загрузиться (падение, а не долгая загрузка)."""
 
@@ -472,8 +551,9 @@ class LlamaServer:
     """Процесс llama-server на свободном локальном порту."""
 
     def __init__(self, exe: Path, model: Path, use_gpu: bool = True, ctx: int = 8192, threads: int = 0,
-                 env: Optional[Dict[str, str]] = None):
+                 env: Optional[Dict[str, str]] = None, parallel: int = 1):
         self.exe, self.model, self.use_gpu, self.ctx, self.threads = exe, model, use_gpu, ctx, threads
+        self.parallel = max(1, parallel)
         self.env = env if env is not None else runtime_env()
         self.proc: Optional[subprocess.Popen] = None
         self.port = 0
@@ -488,7 +568,7 @@ class LlamaServer:
               timeout: float = 600) -> None:
         self.port = _free_port()
         args = [str(self.exe), "-m", str(self.model), "--host", "127.0.0.1", "--port", str(self.port),
-                "-c", str(self.ctx), "-np", "1", "--no-webui", "--no-mmproj", "--reasoning-budget", "0",
+                "-c", str(self.ctx), "-np", str(self.parallel), "--no-webui", "--no-mmproj", "--reasoning-budget", "0",
                 "--alias", "local"]
         if not self.use_gpu:
             args += ["--device", "none"]
@@ -583,6 +663,118 @@ def _kill_with_parent(proc: subprocess.Popen):
         return None
 
 
+def start_server(exe: Path, model: Path, use_gpu: bool, threads: int, status: StatusFn,
+                 cancel: Optional[threading.Event], parallel: int = 1, ctx: int = 8192,
+                 what: str = "Нейросеть", instead: str = "машинный перевод или облачную нейросеть") -> LlamaServer:
+    """Запуск llama-server с запасными вариантами: движок, упавший на старте, — ещё раз без встраиваемых
+    слоёв Vulkan (оверлеи), а затем на процессоре, копией без модуля видеокарты. Удачный вариант
+    запоминается до конца работы программы. ``parallel`` — сколько запросов сервер ведёт одновременно."""
+    global _START_MODE
+    attempts = [("gpu", exe, use_gpu, runtime_env())]
+    if use_gpu:
+        attempts.append(("gpu-no-layers", exe, True, runtime_env(no_layers=True)))
+    attempts.append(("cpu", None, False, runtime_env(no_layers=True)))
+    if _START_MODE:
+        attempts = [a for a in attempts if a[0] == _START_MODE] or attempts
+    last: Optional[ServerCrashed] = None
+    for mode, path, gpu, env in attempts:
+        if mode == "cpu":
+            path = cpu_runtime_exe()
+            if path is None:
+                break
+            if use_gpu:
+                status(f"{what} падает при работе с видеокартой — запускаю на процессоре "
+                       "(медленнее, но работает)", None)
+        elif mode == "gpu-no-layers":
+            status(f"{what} упала при запуске — пробую ещё раз без оверлеев видеокарты", None)
+        server = LlamaServer(path or exe, model, use_gpu=gpu, threads=threads, env=env, parallel=parallel, ctx=ctx)
+        try:
+            server.start(status, cancel)
+        except ServerCrashed as exc:
+            log.warning("llama-server (%s) упал при запуске: %s", mode, exc)
+            last = exc
+            continue
+        if mode != "gpu":
+            log.warning("llama-server работает в режиме «%s»", mode)
+        _START_MODE = mode
+        return server
+    raise TranslatorError(
+        f"{last}. Нейросеть не запускается на этом ПК ни с видеокартой, ни на процессоре. Обновите драйвер "
+        f"видеокарты и закройте программы с оверлеем (MSI Afterburner/RivaTuner, OBS, Discord), либо выберите "
+        f"{instead}. Подробности: {paths.logs_dir() / 'llama-server.log'}")
+
+
+# ---------- два запроса разом ----------
+
+#: при переводе игры целиком нейросеть на ПК ведёт два запроса разом: токены обеих пачек считаются за один
+#: проход по весам модели, а их чтение из памяти и есть основное время. Каждому слоту — свой контекст в
+#: SLOT_CTX токенов, как у единственного слота раньше, поэтому пачки и ответы те же
+BATCH_SLOTS = 2
+SLOT_CTX = 8192
+#: запас свободной видеопамяти (как у самого llama.cpp, --fit-target) и ОЗУ без видеокарты
+FIT_MARGIN_MB = 1024
+RAM_MARGIN_GB = 4.0
+
+
+def fit_params_exe(server: Path) -> Optional[Path]:
+    """llama-fit-params рядом с llama-server (есть в сборках llama.cpp с конца 2025 года)."""
+    p = server.parent / ("llama-fit-params.exe" if sys.platform == "win32" else "llama-fit-params")
+    return p if p.is_file() else None
+
+
+def parse_fit_print(out: str) -> Optional[Dict[str, int]]:
+    """Вывод ``llama-fit-params --fit-print on`` (строки «устройство модель контекст буферы», МиБ, последняя —
+    «Host») → {устройство: МиБ всего}; None, если вывод не такой."""
+    mem: Dict[str, int] = {}
+    for m in re.finditer(r"^(\S+) (\d+) (\d+) (\d+) *$", out or "", re.M):
+        mem[m.group(1)] = int(m.group(2)) + int(m.group(3)) + int(m.group(4))
+    return mem if "Host" in mem else None
+
+
+def estimate_memory_mb(exe: Path, model: Path, use_gpu: bool, slots: int,
+                       ctx: int = SLOT_CTX) -> Optional[Dict[str, int]]:
+    """Сколько памяти займёт модель с ``slots`` слотами по ``ctx`` токенов: {устройство: МиБ}, «Host» — ОЗУ.
+    Считает сам llama.cpp (llama-fit-params) без загрузки весов, за секунду-две. None — оценить нечем."""
+    tool = fit_params_exe(exe)
+    if tool is None:
+        return None
+    args = [str(tool), "-m", str(model), "-c", str(ctx * slots), "-np", str(slots), "--fit-print", "on"]
+    if not use_gpu:
+        args += ["--device", "none"]
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, timeout=120, creationflags=_NO_WINDOW,
+                             cwd=str(tool.parent), env=runtime_env(), encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.info("Оценка памяти llama.cpp не запустилась: %s", exc)
+        return None
+    if res.returncode != 0:
+        log.info("Оценка памяти llama.cpp: %s", exit_reason(res.returncode))
+        return None
+    return parse_fit_print(res.stdout)
+
+
+def batch_slots(exe: Path, model: Path, use_gpu: bool) -> int:
+    """Сколько запросов разом вести при переводе игры целиком: два, если с двумя слотами модель целиком
+    помещается в свободную видеопамять с запасом (без видеокарты — в ОЗУ), иначе один, как раньше. Второй
+    слот, вытеснивший часть модели на процессор, замедлил бы перевод, а не ускорил."""
+    gpu = use_gpu and _START_MODE != "cpu"         # видеокарта на этом ПК уже роняла движок — он на процессоре
+    tool_exe = exe if gpu else (cpu_runtime_exe() or exe)
+    mem = estimate_memory_mb(tool_exe, model, gpu, BATCH_SLOTS)
+    if not mem:
+        return 1
+    devices = {k: v for k, v in mem.items() if k != "Host" and v > 0}
+    if gpu and devices:
+        free = {d["id"]: d["free_gb"] * 1024 for d in gpu_devices()}
+        fits = all(need + FIT_MARGIN_MB <= free.get(dev, 0) for dev, need in devices.items())
+        log.info("Два слота нейросети: нужно %s МиБ, свободно %s МиБ — %s", devices,
+                 {k: int(v) for k, v in free.items()}, "помещаются" if fits else "не помещаются")
+    else:
+        fits = mem["Host"] / 1024 + RAM_MARGIN_GB <= total_ram_gb()
+        log.info("Два слота нейросети на процессоре: нужно %d МиБ ОЗУ из %.1f ГБ — %s", mem["Host"],
+                 total_ram_gb(), "помещаются" if fits else "не помещаются")
+    return BATCH_SLOTS if fits else 1
+
+
 # ---------- переводчик ----------
 
 class LocalTranslator(LLMTranslator):
@@ -596,6 +788,7 @@ class LocalTranslator(LLMTranslator):
         self.custom_model = Path(custom_model) if custom_model else None
         self.use_gpu = use_gpu
         self.threads = threads
+        self.batch = False
         self.server: Optional[LlamaServer] = None
         name = self.custom_model.stem if self.custom_model else self.preset.id
         client = ChatClient("http://127.0.0.1:0/v1", model="local", local=True, timeout=900, max_retries=2,
@@ -618,44 +811,20 @@ class LocalTranslator(LLMTranslator):
         self.client.base_url = self.server.base_url
         super().prepare(status, cancel)
 
+    def for_batch(self) -> None:
+        """Перевод игры целиком: два запроса разом, если память позволяет (см. :func:`batch_slots`)."""
+        self.batch = True
+
     def _start_server(self, exe: Path, model: Path, status: StatusFn,
                       cancel: Optional[threading.Event]) -> "LlamaServer":
-        """Запуск с запасными вариантами: движок, упавший на старте, — ещё раз без встраиваемых слоёв
-        Vulkan (оверлеи), а затем на процессоре, копией без модуля видеокарты. Удачный вариант
-        запоминается до конца работы программы."""
-        global _START_MODE
-        attempts = [("gpu", exe, self.use_gpu, runtime_env())]
-        if self.use_gpu:
-            attempts.append(("gpu-no-layers", exe, True, runtime_env(no_layers=True)))
-        attempts.append(("cpu", None, False, runtime_env(no_layers=True)))
-        if _START_MODE:
-            attempts = [a for a in attempts if a[0] == _START_MODE] or attempts
-        last: Optional[ServerCrashed] = None
-        for mode, path, gpu, env in attempts:
-            if mode == "cpu":
-                path = cpu_runtime_exe()
-                if path is None:
-                    break
-                if self.use_gpu:
-                    status("Нейросеть падает при работе с видеокартой — запускаю её на процессоре "
-                           "(медленнее, но работает)", None)
-            elif mode == "gpu-no-layers":
-                status("Нейросеть упала при запуске — пробую ещё раз без оверлеев видеокарты", None)
-            server = LlamaServer(path or exe, model, use_gpu=gpu, threads=self.threads, env=env)
-            try:
-                server.start(status, cancel)
-            except ServerCrashed as exc:
-                log.warning("llama-server (%s) упал при запуске: %s", mode, exc)
-                last = exc
-                continue
-            if mode != "gpu":
-                log.warning("llama-server работает в режиме «%s»", mode)
-            _START_MODE = mode
-            return server
-        raise TranslatorError(
-            f"{last}. Нейросеть не запускается на этом ПК ни с видеокартой, ни на процессоре. Обновите драйвер "
-            "видеокарты и закройте программы с оверлеем (MSI Afterburner/RivaTuner, OBS, Discord), либо выберите "
-            f"машинный перевод или облачную нейросеть. Подробности: {paths.logs_dir() / 'llama-server.log'}")
+        slots = 1
+        if self.batch:
+            status("Оценка памяти для нейросети…", None)
+            slots = batch_slots(exe, model, self.use_gpu)
+        server = start_server(exe, model, self.use_gpu, self.threads, status, cancel, parallel=slots,
+                              ctx=SLOT_CTX * slots)
+        self.parallel = server.parallel
+        return server
 
     def _fit_to_vram(self, status: StatusFn) -> None:
         """llama.cpp раскладывает модель по свободной видеопамяти на момент запуска: что не влезло,

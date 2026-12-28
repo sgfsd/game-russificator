@@ -17,6 +17,11 @@
 Глубокий проход — когда экран замер (меню, надпись, диалог ждёт клика) — ищет надписи на
 картинках и текстурах, особые шрифты и мелкий текст (:mod:`~russificator.overlay.vision`).
 
+Сцена движется (камера в 3D, прокрутка) — перевод «впаян» в надпись (:mod:`~russificator.overlay.anchor`):
+следящий ведёт её от кадра к кадру, и заплатка с переводом на каждом кадре переносится на её
+место — с перспективой, светом сцены и дырами там, где надпись загорожена. Кадры тогда снимаются
+чаще (до 30 в секунду), а положение предсказывается к моменту показа.
+
 Окно программы узнаёт состояние и управляет службой по HTTP на 127.0.0.1
 (порт :data:`~russificator.overlay.STATUS_PORT`): /status, /toggle, /reload, /quit…
 Порт заодно не даёт запустить вторую копию.
@@ -42,7 +47,7 @@ import numpy as np
 
 from .. import paths, settings
 from . import STATUS_PORT
-from . import detect, inline, pixels, render, text, vision, win32
+from . import anchor, detect, inline, pixels, render, text, vision, win32
 from .ocr import OcrUnavailable
 from .pipeline import SKIP, Job, LiveBlock, Pipeline, make_block
 from .text import Line, Rect, TranslationCache
@@ -63,6 +68,14 @@ BLACK_FRAMES = 40
 #: пауза между кадрами, пока что-то происходит (перевод на экране, картинка меняется), и в покое
 FRAME_ACTIVE = 1 / 15
 FRAME_IDLE = 0.15
+#: …а пока надписи движутся вместе со сценой — чаще: перевод должен поспевать за камерой
+FRAME_MOVING = 1 / 30
+#: от снимка кадра до появления картинки на экране (кроме нашего расчёта) — на столько вперёд
+#: предсказывается положение движущейся надписи
+PRESENT_LAG = 0.012
+#: под неподвижной надписью картинка менялась столько секунд назад — стёртые буквы закрашиваются
+#: по текущему кадру (субтитры поверх едущей сцены), а не застывшим фоном
+LIVE_BG = 0.3
 #: как часто кадр окна игры сверяется со снимком экрана (не застыл ли, не заливка ли), с
 CROSSCHECK = 3.0
 #: глубокий проход — когда экран неподвижен столько секунд
@@ -219,7 +232,8 @@ class LiveService:
                 spent = time.monotonic() - started
                 if self.target is not None:
                     self.speed["frame"].add(spent)
-                interval = FRAME_ACTIVE if self._active() else FRAME_IDLE
+                interval = FRAME_MOVING if self.target is not None and self.pipe.moving() else \
+                    FRAME_ACTIVE if self._active() else FRAME_IDLE
                 self._wake.wait(max(0.005, interval - spent))
                 self._wake.clear()
         finally:
@@ -382,7 +396,7 @@ class LiveService:
                 continue                        # от прошлой игры/области
             if job.deep:
                 self.pipe.busy = False
-                added = self.pipe.add_deep(found)
+                added = self.pipe.add_deep(found, job)
                 self.deep_found += len(added)
                 if added:
                     log.info("глубокий проход: %s", " | ".join(b.text[:40] for b in added))
@@ -884,8 +898,11 @@ class LiveService:
             if not d:
                 continue
             root = Path(d)
-            if (root / BACKUP_DIR).is_dir() or (root / "BepInEx" / "plugins" / "XUnity.AutoTranslator").is_dir():
-                return True
+            try:   # папка без доступа (выше exe — чужой профиль, корень диска) — «не русифицирована»
+                if (root / BACKUP_DIR).is_dir() or (root / "BepInEx" / "plugins" / "XUnity.AutoTranslator").is_dir():
+                    return True
+            except OSError:
+                continue
         return False
 
     def _drop_target(self) -> None:
@@ -905,25 +922,34 @@ class LiveService:
             self.gui.hide()
 
     def _show(self, x: int, y: int, w: int, h: int, img) -> None:
-        visible = self.pipe.visible()
+        now = time.monotonic()
+        visible = self.pipe.visible(now)
         if not visible:
             self._hide()
             return
+        use_inline = _cfg(self.cfg, "live_style") != "plate"
+        # надписи, которые рисуются заново на каждом кадре: движутся вместе со сценой или стоят, а
+        # под ними едет сцена (у остальных заплатка готова и просто лежит на месте)
+        dynamic = {id(b) for b, _ in visible
+                   if b.tracked(now) or use_inline and self.pipe.changed_since(b.where, now - LIVE_BG)}
         sig = (x, y, w, h, tuple((id(b), tr) for b, tr in visible))
-        if sig == self._shown_sig and not self._redraw:
+        if sig == self._shown_sig and not self._redraw and not dynamic:
             return
         self._redraw = False
         style = render.Style(font_scale=float(_cfg(self.cfg, "live_font_scale")),
                              opacity=float(_cfg(self.cfg, "live_opacity")))
-        use_inline = _cfg(self.cfg, "live_style") != "plate"
+        horizon = max(0.0, now - self.pipe.frame_at) + PRESENT_LAG
         patches: List[inline.Patch] = []
         plates: List[render.Item] = []
         for b, tr in visible:
             patch = self._patch(b, tr, w, h) if use_inline else None
             if patch is not None:
-                patches.append(patch)
+                if id(b) in dynamic:
+                    patch = self._placed(b, patch, img, w, h, horizon, now)
+                if patch is not None:
+                    patches.append(patch)
             else:
-                plates.append(render.Item(rect=b.rect, text=tr, line_h=b.line_height))
+                plates.append(render.Item(rect=b.where, text=tr, line_h=b.line_height))
             if id(b) not in self._shown_ids:
                 log.debug("показана через %d мс после кадра: %s", (time.monotonic() - b.read_at) * 1000, tr[:50])
                 self._note("показан перевод", f"{b.source[:120]} → {tr[:120]}")
@@ -946,6 +972,24 @@ class LiveService:
         self.gui.show_frame(x, y, w, h, data)
         self._shown_sig = sig
         self._on = True
+
+    def _placed(self, b: LiveBlock, patch: inline.Patch, img, w: int, h: int, horizon: float,
+                now: float) -> Optional[inline.Patch]:
+        """Заплатка на нынешнем месте надписи (сцена движется) или со свежим фоном (под надписью
+        едет сцена). None — надписи сейчас не видно."""
+        try:
+            if b.tracked(now):
+                H = b.anchor.placement(horizon)
+                if H is None:
+                    return None
+                return anchor.place(patch, H, (w, h), cur=img, ref=b.frame, live=True,
+                                    check_occlusion=b.anchor.ncc < 0.97)
+            return anchor.place(patch, None, (w, h), cur=img, live=True)
+        except Exception:  # noqa: BLE001
+            if time.monotonic() - self._last_error_log > 30:
+                log.exception("перевод не перенесён на место надписи")
+                self._last_error_log = time.monotonic()
+            return patch
 
     def _patch(self, b: LiveBlock, tr: str, w: int, h: int) -> Optional[inline.Patch]:
         """Русский текст на месте оригинала: считается один раз на перевод надписи. None — нарисовать

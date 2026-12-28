@@ -21,6 +21,13 @@ XUnity переводит текст в момент, когда игра кла
     строкой не справляется — перевод должен быть в самой таблице (Death Must Die).
 Каждый изменённый файл перечитывается и сверяется (те же объекты, перевод на месте) — иначе он
 не записывается. Оригиналы — в бэкапе, откат возвращает их.
+
+Ссылки (``translation.refs``: строка встречается и как ключ, литерал кода, имя объекта или сцены) в места
+без известной структуры — сырые байты, поля с незнакомыми именами, JSON и CSV — не вписываются: там не
+отличить показ от поиска, а перевод ключа ломает игру. Их показывает словарь XUnity. Таблицы локализации
+(I2, Unity Localization, UTAGE, таблицы-записи) хранят ключ отдельно — туда перевод пишется и для ссылки.
+Надпись текстового компонента, совпавшая с литералом кода, при работающем XUnity тоже не вписывается:
+код мог сравнивать надпись, а показ и так сделает XUnity.
 """
 
 from __future__ import annotations
@@ -30,17 +37,28 @@ import io
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from ...translation.filters import looks_technical, looks_translatable
 from ...translation.lang import cjk_letters, cjk_text
-from . import text_assets, unitypy_io
+from . import text_assets, tmp_layout, ugui_layout, unitypy_io
 
 log = logging.getLogger("russificator.unity")
 
 StatusFn = Callable[..., None]
+
+#: сколько секунд можно разбирать один файл. Yandere Simulator: внедрение висело на одном файле больше
+#: 2,5 часа. Файл, не уложившийся в срок, не меняется — перевод в нём остаётся за XUnity (на лету)
+FILE_BUDGET = 15 * 60
+#: без XUnity прямой перевод — единственный способ, ему можно больше
+FILE_BUDGET_NO_RUNTIME = 40 * 60
+
+
+class FileTimeout(Exception):
+    """Файл разбирается дольше :data:`FILE_BUDGET` — пропущен."""
 
 
 @dataclass
@@ -48,6 +66,8 @@ class DirectReport:
     files: int = 0
     strings: int = 0
     skipped_ambiguous: int = 0
+    #: строк-ссылок (ключи, код, имена), которые не вписаны в места без известной структуры
+    protected: int = 0
     #: записи таблиц Unity Localization других языков, получившие русский
     other_locales: int = 0
     errors: List[str] = field(default_factory=list)
@@ -130,8 +150,13 @@ def patch_raw(data: bytes, mapping: Dict[bytes, bytes],
 
 # ---------- CSV и JSON ----------
 
-def patch_document(text: str, mapping: Dict[str, str]) -> Tuple[str, int]:
-    """Перевод фраз в тексте CSV/JSON (Ink и прочие форматы — не трогаются)."""
+def patch_document(text: str, mapping: Dict[str, str], full: Optional[Dict[str, str]] = None) -> Tuple[str, int]:
+    """Перевод фраз в тексте CSV/JSON и таблицах-записях (Ink и прочие форматы — не трогаются). ``full`` —
+    все переводы, не только фразы: в таблице-записях значение — всегда текст для игрока (ключи
+    записаны отдельной строкой), и короткие подписи («Full Screen») тоже вписываются."""
+    found = text_assets.records(text)
+    if found is not None:
+        return _patch_records(text, found, full if full is not None else mapping)
     head = text.lstrip()[:200]
     if head[:1] in "{[":
         try:
@@ -151,8 +176,8 @@ def patch_document(text: str, mapping: Dict[str, str]) -> Tuple[str, int]:
                 return v
             if isinstance(v, list):
                 return [walk(x) for x in v]
-            if isinstance(v, dict):
-                return {k: walk(x) for k, x in v.items()}
+            if isinstance(v, dict):    # значения полей-ключей («id», «scene», «next») — не текст
+                return {k: (x if isinstance(x, str) and _key_field(str(k)) else walk(x)) for k, x in v.items()}
             return v
         new = walk(data)
         if not n[0]:
@@ -160,51 +185,100 @@ def patch_document(text: str, mapping: Dict[str, str]) -> Tuple[str, int]:
         bom = "﻿" if text.startswith("﻿") else ""
         indent = 2 if "\n" in text.strip()[:2000] else None
         return bom + json.dumps(new, ensure_ascii=False, indent=indent), n[0]
-    return _patch_csv(text, mapping)
+    return _patch_csv(text, mapping, full)
 
 
-def _patch_csv(text: str, mapping: Dict[str, str]) -> Tuple[str, int]:
+#: знаки, которыми в таблице-записях начинаются ключи и значения: в переводе с них не должна начинаться
+#: ни одна строка, кроме первой, — иначе игра прочитает кусок перевода как новую запись или новый язык
+_RECORD_MARKS = "&@#$!%|~^"
+
+
+def _record_safe(source: str, tr: str) -> bool:
+    if not tr.strip() or tr == source:
+        return False
+    if source[:1] in _RECORD_MARKS and tr[:1] != source[:1]:
+        return False
+    rest = tr.replace("\r\n", "\n").split("\n")[1:]
+    gaps = "\n\n" in source                     # абзацы внутри значения («Core Changes… ↵↵ Unit Balance…»)
+    return all((line.strip() and line.strip()[0] not in _RECORD_MARKS) or (gaps and not line.strip())
+               for line in rest)
+
+
+def _patch_records(text: str, found, mapping: Dict[str, str]) -> Tuple[str, int]:
+    """Перевод значений языка оригинала в таблице-записях (``text_assets.records``): игра читает русский из
+    своей таблицы и сама делает из своих кодов цвета теги — перевод совпадает с тем, что на экране."""
+    values, source = found
+    eol = "\r\n" if "\r\n" in text else "\n"
+    out, last, n = [], 0, 0
+    for v in sorted(values, key=lambda x: x.start):
+        if v.column not in source:
+            continue
+        tr = mapping.get(v.text)
+        if tr is None or not _record_safe(v.text, tr):
+            continue
+        out.append(text[last:v.start])
+        out.append(tr.replace("\r\n", "\n").replace("\n", eol))
+        last = v.end
+        n += 1
+    if not n:
+        return text, 0
+    out.append(text[last:])
+    return "".join(out), n
+
+
+def _patch_csv(text: str, mapping: Dict[str, str], full: Optional[Dict[str, str]] = None) -> Tuple[str, int]:
     lines = text.splitlines(keepends=True)
     if len(lines) < 2:
         return text, 0
-    first = lines[0]
+    first = lines[0].removeprefix("\ufeff")
     delim = "\t" if "\t" in first else "," if "," in first else ";" if ";" in first else None
     if delim is None:
         return text, 0
-    out: List[str] = []
+    try:
+        schema = text_assets.csv_columns(next(csv.reader([first], delimiter=delim, strict=True)))
+    except (csv.Error, StopIteration):
+        return text, 0
+    if schema and not schema.source:
+        return text, 0
+    # Only explicit language columns in a keyed translation table may receive
+    # short labels or strings which also occur as keys elsewhere.
+    values = full if schema and schema.localization and full is not None else mapping
     count = 0
-    # построчно: если строка CSV многострочная (кавычки с переводом строки) — не трогаем её
-    for line in lines:
-        body = line.rstrip("\r\n")
-        nl = line[len(body):]
-        if body.count('"') % 2:
-            out.append(line)
-            continue
-        try:
-            cells = next(csv.reader([body], delimiter=delim))
-        except (csv.Error, StopIteration):
-            out.append(line)
-            continue
-        raw_cells = _split_raw(body, delim)
-        if len(raw_cells) != len(cells):
-            out.append(line)
-            continue
-        changed = False
-        for i, cell in enumerate(cells):
-            tr = mapping.get(cell)
-            if tr is None:
+    reader = csv.reader(lines, delimiter=delim, strict=True)
+    end = 0
+    try:
+        for cells in reader:
+            index, end = end, reader.line_num
+            if end != index + 1 or not cells:
+                continue  # Preserve the entire multiline record, including interior physical lines.
+            if schema and (index == 0 or len(cells) != len(schema.header)):
                 continue
-            quoted = raw_cells[i].startswith('"')
-            if quoted:
-                raw_cells[i] = '"' + tr.replace('"', '""') + '"'
-            elif delim in tr or '"' in tr or "\n" in tr:
-                continue                               # без кавычек игра режет по разделителю — не ломаем
-            else:
-                raw_cells[i] = tr
-            changed = True
-            count += 1
-        out.append(delim.join(raw_cells) + nl if changed else line)
-    return "".join(out), count
+            line = lines[index]
+            body = line.rstrip("\r\n")
+            raw_cells = _split_raw(body, delim)
+            if len(raw_cells) != len(cells):
+                continue
+            changed = False
+            for i in (schema.source if schema else range(len(cells))):
+                source = schema.value(cells[i]) if schema else cells[i]
+                tr = values.get(source)
+                if not source or not tr or tr == source or "\n" in tr or "\r" in tr:
+                    continue
+                if schema and schema.wrapped:
+                    tr = '"' + tr + '"'
+                if raw_cells[i].startswith('"'):
+                    raw_cells[i] = '"' + tr.replace('"', '""') + '"'
+                elif delim in tr or '"' in tr:
+                    continue
+                else:
+                    raw_cells[i] = tr
+                changed = True
+                count += 1
+            if changed:
+                lines[index] = delim.join(raw_cells) + line[len(body):]
+    except csv.Error:
+        return text, 0
+    return "".join(lines), count
 
 
 def _split_raw(body: str, delim: str) -> List[str]:
@@ -233,7 +307,7 @@ _KEY_WORDS = {"id", "ids", "key", "keys", "term", "terms", "guid", "name", "name
 
 
 def _key_field(name: str) -> bool:
-    if name == "m_Name":
+    if name in ("m_Name", "m_StringArgument"):
         return True
     words = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", name or "")
     return bool(words) and words[-1].lower() in _KEY_WORDS
@@ -485,6 +559,40 @@ def raw_i2(data: bytes) -> Optional[I2Table]:
     return _i2_rows(_lang_index(names, codes, "english", "en"), _lang_index(names, codes, "russian", "ru"), rows)
 
 
+_TEXT_SETTERS = {
+    ("TMPro.TMP_Text", "Unity.TextMeshPro"),
+    ("TMPro.TextMeshProUGUI", "Unity.TextMeshPro"),
+    ("TMPro.TextMeshPro", "Unity.TextMeshPro"),
+    ("UnityEngine.UI.Text", "UnityEngine.UI"),
+    ("UnityEngine.TextMesh", "UnityEngine.TextRenderingModule"),
+    ("UnityEngine.TextMesh", "UnityEngine"),
+}
+
+
+def event_captions(persistent) -> Iterator[dict]:
+    """Only a serialized String-mode property setter on a known text widget.
+
+    A button may display and dispatch the same literal in adjacent callbacks.
+    No path-based learning or generic translation may cross that boundary.
+    """
+    calls = persistent.get("m_Calls") if isinstance(persistent, dict) else None
+    if not isinstance(calls, list):
+        return
+    for call in calls:
+        if (not isinstance(call, dict) or call.get("m_MethodName") != "set_text"
+                or call.get("m_Mode") != 5 or call.get("m_CallState") not in (1, 2)):
+            continue
+        target = call.get("m_Target")
+        typename = call.get("m_TargetAssemblyTypeName")
+        args = call.get("m_Arguments")
+        if (not isinstance(target, dict) or type(target.get("m_PathID")) is not int or not target["m_PathID"]
+                or not isinstance(typename, str) or not isinstance(args, dict)):
+            continue
+        owner = tuple(chunk.strip() for chunk in typename.split(",", 2)[:2])
+        if owner in _TEXT_SETTERS and isinstance(args.get("m_StringArgument"), str):
+            yield args
+
+
 def _string_leaves(tree) -> Iterator[Tuple[object, object, str, str]]:
     """(контейнер, ключ или индекс, путь поля, строка) для строк дерева в полях, имя которых не похоже
     на ключ. Путь — имена полей через «/», без номеров в списках: у всех элементов списка он общий."""
@@ -494,6 +602,10 @@ def _string_leaves(tree) -> Iterator[Tuple[object, object, str, str]]:
         if isinstance(node, dict):
             for k, v in node.items():
                 sub = f"{path}/{k}" if path else str(k)
+                if k == "m_PersistentCalls":
+                    for args in event_captions(v):
+                        yield args, "m_StringArgument", sub, args["m_StringArgument"]
+                    continue
                 if isinstance(v, str):
                     if not _key_field(k):
                         yield node, k, sub, v
@@ -515,11 +627,12 @@ def tree_signature(tree) -> tuple:
 
 def text_fields(tree, phrases: Dict[str, str]) -> Set[str]:
     """Поля объекта, где лежит хотя бы одна фраза с переводом, — поля для текста игрока."""
-    return {path for _, _, path, v in _string_leaves(tree) if _translated(v, phrases) is not None}
+    return {path for _, key, path, v in _string_leaves(tree)
+            if key != "m_StringArgument" and _translated(v, phrases) is not None}
 
 
 def patch_fields(tree, phrases: Dict[str, str], full: Optional[Dict[str, str]] = None,
-                 fields: Iterable[str] = ()) -> int:
+                 fields: Iterable[str] = (), ui: Optional[Dict[str, str]] = None) -> int:
     """Прочие объекты: фразы в полях, имя которых не похоже на ключ, а в текстовых полях ``fields``
     (см. :func:`text_fields`) — любая строка с переводом из ``full``.
 
@@ -530,7 +643,12 @@ def patch_fields(tree, phrases: Dict[str, str], full: Optional[Dict[str, str]] =
     fields = set(fields)
     count = 0
     for node, key, path, v in list(_string_leaves(tree)):
-        t = _translated(v, full if full is not None and path in fields else phrases)
+        if key == "m_StringArgument":
+            if ui is None:
+                continue
+            t = _translated(v, ui)
+        else:
+            t = _translated(v, full if full is not None and path in fields else phrases)
         if t is not None and t != v:
             node[key] = t
             count += 1
@@ -610,9 +728,13 @@ def fill_string_table(tree: dict, by_id: Dict[int, str]) -> int:
 def string_table_key(obj, tree: dict) -> Optional[Tuple[str, int]]:
     """Набор строк, к которому относится таблица: её общая таблица ключей (``m_SharedData``) — одна у всех
     языков, даже из разных бандлов (файл ссылки — по имени CAB, номер объекта — path_id)."""
-    ptr = tree.get("m_SharedData") or {}
+    return asset_key(obj, tree.get("m_SharedData") or {})
+
+
+def asset_key(obj, ptr: dict) -> Optional[Tuple[str, int]]:
+    """Resolve a PPtr by serialized file and path ID, including external assets."""
     fid, pid = int(ptr.get("m_FileID", 0) or 0), int(ptr.get("m_PathID", 0) or 0)
-    if not pid:
+    if not pid or fid < 0:
         return None
     af = getattr(obj, "assets_file", None)
     if fid == 0:
@@ -625,9 +747,12 @@ def string_table_key(obj, tree: dict) -> Optional[Tuple[str, int]]:
     return re.split(r"[\\/]", name)[-1].lower(), pid
 
 
-def patch_tree(tree: dict, full: Dict[str, str], phrases: Dict[str, str], fields: Iterable[str] = ()) -> int:
+def patch_tree(tree: dict, full: Dict[str, str], phrases: Dict[str, str], fields: Iterable[str] = (),
+               ui: Optional[Dict[str, str]] = None, generic: Optional[Dict[str, str]] = None) -> int:
     """Перевести строки дерева объекта. ``fields`` — его текстовые поля, узнанные по фразам в объектах
-    того же класса (:func:`text_fields`)."""
+    того же класса (:func:`text_fields`). ``full`` — для таблиц локализации; ``ui`` — для надписей
+    текстовых компонентов, ``generic`` — для полей с незнакомыми именами (без ссылок, см. :func:`apply`);
+    по умолчанию — тот же ``full``."""
     grid_lists = utage_grid_lists(tree)
     if grid_lists:
         return sum(patch_utage_grids(grids, full) for grids in grid_lists)
@@ -636,7 +761,9 @@ def patch_tree(tree: dict, full: Dict[str, str], phrases: Dict[str, str], fields
     n = patch_i2_source(tree, full)
     if n:
         return n
-    return patch_text_component(tree, full) + patch_fields(tree, phrases, full, fields)
+    return (patch_text_component(tree, full if ui is None else ui)
+            + patch_fields(tree, phrases, full if generic is None else generic, fields,
+                           ui=full if ui is None else ui))
 
 
 def typetree_donors(files: List[Path]) -> Dict[Tuple[str, str], object]:
@@ -740,16 +867,28 @@ def _wanted_bundle(path: Path, with_text: Optional[Set[str]], runtime: bool) -> 
 
 def apply(game, pairs: Dict[str, str], backup, status: StatusFn = lambda *a, **k: None,
           files: Optional[List[Path]] = None, loose: Optional[List[Path]] = None,
-          bundles_with_text: Optional[Set[str]] = None, runtime: bool = True) -> DirectReport:
+          bundles_with_text: Optional[Set[str]] = None, runtime: bool = True,
+          protected: Optional[Dict[str, str]] = None, safe: bool = False,
+          caption_widths: Optional[dict] = None) -> DirectReport:
     """``bundles_with_text`` — имена файлов, где извлечение нашло текст: бандлы Addressables без текста
-    не открываются (они бывают по нескольку гигабайт). ``runtime`` — в игре работает XUnity."""
+    не открываются (они бывают по нескольку гигабайт). ``runtime`` — в игре работает XUnity.
+    ``protected`` — ссылки (текст -> вид, см. ``translation.refs``): в места без известной структуры не
+    вписываются. ``safe`` — безопасный режим: перевод только в таблицы локализации и надписи текстовых
+    компонентов, никаких сырых байтов, полей с незнакомыми именами и документов."""
     from . import addressables
     from . import extract as _extract
+    from ...translation import refs as _refs
     rep = DirectReport()
+    protected = protected or {}
     full = {s: t for s, t in pairs.items() if t and t != s and looks_translatable(s)}
-    text_map = phrase_map(pairs)
     if not full:
         return rep
+    rep.protected = sum(1 for s in full if s in protected)
+    # места без известной структуры: только строки, которые не служат ключом нигде в игре
+    generic = {} if safe else {s: t for s, t in full.items() if s not in protected}
+    text_map = phrase_map(generic)
+    # надпись компонента, совпавшая с литералом кода: при работающем XUnity её покажет он (код мог сравнивать)
+    ui = {s: t for s, t in full.items() if not (runtime and protected.get(s) == _refs.CODE)}
     byte_map = {k.encode("utf-8"): v.encode("utf-8") for k, v in text_map.items()}
     every = _extract.serialized_files(game)
     files = files if files is not None else [
@@ -762,7 +901,7 @@ def apply(game, pairs: Dict[str, str], backup, status: StatusFn = lambda *a, **k
         try:
             raw = path.read_bytes()
             text = raw.decode("utf-8-sig")
-            new, n = patch_document(text, text_map)
+            new, n = patch_document(text, text_map, full)   # таблица-записи — локализация: ключи отдельно
             if n:
                 out = new.encode("utf-8")
                 if raw.startswith(b"\xef\xbb\xbf") and not out.startswith(b"\xef\xbb\xbf"):
@@ -780,15 +919,25 @@ def apply(game, pairs: Dict[str, str], backup, status: StatusFn = lambda *a, **k
     gen = _extract._typetree_generator(game, [])
     learned: Dict[tuple, Set[str]] = {}         # класс объекта -> его текстовые поля (по всем файлам игры)
     string_ids: Dict[Tuple[str, int], Dict[int, str]] = {}  # таблицы Unity Localization: набор -> m_Id -> перевод
+    budget = FILE_BUDGET if runtime else FILE_BUDGET_NO_RUNTIME
     for i, path in enumerate(files):
-        status(f"Перевод в данных игры: {path.name}", (len(loose) + i) / max(1, len(loose) + len(files)))
+        frac = (len(loose) + i) / max(1, len(loose) + len(files))
+        status(f"Перевод в данных игры: {path.name}", frac)
         try:
-            n, amb = _patch_asset_file(path, byte_map, text_map, full, donors, gen, backup, learned, string_ids)
+            n, amb = _patch_asset_file(path, byte_map, text_map, full, donors, gen, backup, learned, string_ids,
+                                       ui=ui, generic=generic, deadline=time.monotonic() + budget,
+                                       caption_widths=None if safe else caption_widths,
+                                       tick=lambda done, total, _p=path, _f=frac: status(
+                                           f"Перевод в данных игры: {_p.name} — объектов {done} из {total}", _f))
             rep.strings += n
             rep.skipped_ambiguous += amb
             if n:
                 rep.files += 1
                 written.append(path)
+        except FileTimeout:
+            log.warning("Перевод в %s не вписан: дольше %d мин", path.name, budget // 60)
+            rep.errors.append(f"{path.name}: разбирается дольше {budget // 60} мин — файл не изменён, текст в нём "
+                              "переводится на лету")
         except Exception as exc:  # noqa: BLE001
             log.warning("Перевод в %s не вписан: %s", path.name, exc)
             rep.errors.append(f"{path.name}: {exc}")
@@ -817,9 +966,22 @@ def _patch_asset_file(path: Path, byte_map: Dict[bytes, bytes], text_map: Dict[s
                       full: Dict[str, str], donors, gen, backup,
                       learned: Optional[Dict[tuple, Set[str]]] = None,
                       string_ids: Optional[Dict[Tuple[str, int], Dict[int, str]]] = None,
-                      other_locale: bool = False) -> Tuple[int, int]:
+                      other_locale: bool = False, ui: Optional[Dict[str, str]] = None,
+                      generic: Optional[Dict[str, str]] = None, deadline: Optional[float] = None,
+                      tick: Optional[Callable[[int, int], None]] = None, caption_widths: Optional[dict] = None) -> Tuple[int, int]:
     """``string_ids`` — переводы таблиц строк Unity Localization по набору и номеру записи: собираются по
-    английским таблицам, а ``other_locale`` — бандл таблиц другого языка: в нём меняются только они."""
+    английским таблицам, а ``other_locale`` — бандл таблиц другого языка: в нём меняются только они.
+    ``deadline`` — время (``time.monotonic``), после которого файл бросается (:class:`FileTimeout`): ничего
+    не записано, оригинал на месте. ``tick`` — ход разбора (сделано объектов, всего)."""
+    last_tick = [time.monotonic()]
+
+    def check(done: int, total: int) -> None:
+        now = time.monotonic()
+        if deadline is not None and now > deadline:
+            raise FileTimeout(path.name)
+        if tick is not None and now - last_tick[0] > 2:
+            last_tick[0] = now
+            tick(done, total)
     total = ambiguous = 0
     learned = {} if learned is None else learned
     # ключ — (номер файла в бандле, path_id): в data.unity3d у сцен свои, совпадающие path_id
@@ -829,7 +991,10 @@ def _patch_asset_file(path: Path, byte_map: Dict[bytes, bytes], text_map: Dict[s
         if gen is not None:
             env.typetree_generator = gen
         numbers = unitypy_io.file_numbers(env)
-        for obj in env.objects:
+        objects = env.objects
+        for k, obj in enumerate(objects):
+            if k % 64 == 0:
+                check(k, len(objects))
             num = numbers.get(id(obj.assets_file))
             if num is None:
                 continue                    # соседний файл игры, подгруженный UnityPy: здесь не сохраняется
@@ -869,18 +1034,32 @@ def _patch_asset_file(path: Path, byte_map: Dict[bytes, bytes], text_map: Dict[s
                 # двоичная таблица (Luban): строки с длиной впереди — замена текста сбила бы длины
                 if text_assets.decode(script.encode("utf-8", "surrogateescape")) is None:
                     continue
-                new_text, n = patch_document(script, text_map)
+                new_text, n = patch_document(script, text_map, full)
                 if n:
                     ta.m_Script = new_text
                     ta.save()
                     patched[key] = _data_of(obj)
                     total += n
-        for key, obj, tree, nodes in structured:
+        rows = ugui_layout.stacked_rows(structured) if caption_widths else {}
+        for k, (key, obj, tree, nodes) in enumerate(structured):
+            if k % 64 == 0:
+                check(len(objects), len(objects))
             if string_ids is not None and is_string_table(tree):
                 skey = string_table_key(obj, tree)
                 n = patch_string_table(tree, full, string_ids.setdefault(skey, {}) if skey else None)
             else:
-                n = patch_tree(tree, full, text_map, learned.get(tree_signature(tree), ()))
+                old_text = tree.get("m_text")
+                label = tree.get("m_Text") if key in rows else None
+                n = patch_tree(tree, full, text_map, learned.get(tree_signature(tree), ()), ui=ui, generic=generic)
+                if n and label and label != tree.get("m_Text") and caption_widths:
+                    ptr = tree["m_FontData"].get("m_Font")
+                    if isinstance(ptr, dict):
+                        ugui_layout.fit(tree, label, rows[key], caption_widths.get(asset_key(obj, ptr)))
+                font_ptr = tree.get("m_fontAsset")
+                if (n and caption_widths and isinstance(old_text, str) and old_text != tree.get("m_text")
+                        and isinstance(font_ptr, dict)):
+                    key_font = asset_key(obj, font_ptr)
+                    tmp_layout.apply(obj, tree, old_text, caption_widths.get(key_font))
             if n:
                 patched[key] = obj.save_typetree(tree, nodes=nodes)
                 total += n

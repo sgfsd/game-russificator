@@ -44,7 +44,7 @@ ENGINE_TITLES = {
 SOURCE_TITLES = {
     "steam": "Steam", "gog": "GOG", "epic": "Epic Games", "ubisoft": "Ubisoft Connect", "itch": "itch.io",
     "xbox": "Game Pass", "registry": "Установлена", "folder": "Папка поиска", "manual": "Добавлена вручную",
-    "russified": "Русифицирована",
+    "russified": "Русифицирована", "heroic": "Heroic",
 }
 
 #: Steam: не игры (инструменты, среды выполнения)
@@ -87,8 +87,16 @@ def steam_cover(appid: str) -> str:
 # ---------------------------------------------------------------- движок по файлам
 
 def quick_engine(path: Path) -> str:
-    """Движок по характерным файлам (несколько проверок наличия файлов, без чтения)."""
-    p = Path(path)
+    """Движок по характерным файлам (несколько проверок наличия файлов, без чтения). Папка без доступа
+    (своя у другого пользователя, «System Volume Information» рядом с игрой) — «не игра», а не ошибка
+    сканирования: одна такая папка раньше роняла весь поиск игр."""
+    try:
+        return _quick_engine(Path(path))
+    except OSError:
+        return ""
+
+
+def _quick_engine(p: Path) -> str:
     try:
         names = {c.name.lower(): c for c in p.iterdir()}
     except OSError:
@@ -218,7 +226,21 @@ def _vdf(text: str) -> dict:
     return stack[0]
 
 
+#: где Steam живёт в Linux: обычная установка (Steam Deck — ~/.local/share/Steam), ссылки ~/.steam, Flatpak, Snap
+_LINUX_STEAM = (".local/share/Steam", ".steam/steam", ".steam/root", ".steam/debian-installation",
+                ".var/app/com.valvesoftware.Steam/.local/share/Steam", "snap/steam/common/.local/share/Steam")
+
+
 def steam_root() -> Optional[Path]:
+    if sys.platform != "win32":
+        for rel in _LINUX_STEAM:
+            guess = Path.home() / rel
+            if (guess / "steamapps").is_dir() or (guess / "config" / "libraryfolders.vdf").is_file():
+                try:
+                    return guess.resolve()
+                except OSError:
+                    return guess
+        return None
     for hive, sub, name in (("HKCU", r"Software\Valve\Steam", "SteamPath"),
                             ("HKLM", r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
                             ("HKLM", r"SOFTWARE\Valve\Steam", "InstallPath")):
@@ -276,6 +298,21 @@ def steam_games(libraries: Optional[List[Path]] = None) -> Iterator[GameEntry]:
                 yield GameEntry(path=str(path), title=name or folder, source="steam", appid=appid)
 
 
+def steam_appid_for(path: Path) -> str:
+    """AppID Steam-игры по её папке («…/steamapps/common/<папка>»): игру выбрали папкой, а не из «Моих игр»."""
+    path = Path(path)
+    if path.parent.name.lower() != "common" or path.parent.parent.name.lower() != "steamapps":
+        return ""
+    for acf in path.parent.parent.glob("appmanifest_*.acf"):
+        try:
+            st = _vdf(acf.read_text(encoding="utf-8", errors="replace")).get("AppState") or {}
+        except OSError:
+            continue
+        if str(st.get("installdir", "")).lower() == path.name.lower():
+            return str(st.get("appid", ""))
+    return ""
+
+
 # ---------------------------------------------------------------- другие магазины
 
 def gog_games() -> Iterator[GameEntry]:
@@ -308,6 +345,44 @@ def epic_games() -> Iterator[GameEntry]:
             exe = d.get("LaunchExecutable") or ""
             yield GameEntry(path=str(Path(path)), title=d.get("DisplayName") or Path(path).name, source="epic",
                             exe=str(Path(path) / exe) if exe else "")
+
+
+def heroic_games() -> Iterator[GameEntry]:
+    """Heroic Games Launcher (GOG и Epic в Linux и на Steam Deck): списки установленного в его настройках
+    (обычная установка и Flatpak)."""
+    if sys.platform == "win32":
+        return
+    home = Path.home()
+    for cfg in (home / ".config" / "heroic", home / ".var/app/com.heroicgameslauncher.hgl/config/heroic"):
+        gog = cfg / "gog_store" / "installed.json"
+        try:
+            items = json.loads(gog.read_text(encoding="utf-8")).get("installed") or [] if gog.is_file() else []
+        except (OSError, ValueError, AttributeError):
+            items = []
+        for it in items:
+            path = it.get("install_path") if isinstance(it, dict) else None
+            if path and Path(path).is_dir():
+                yield GameEntry(path=str(Path(path)), title=Path(path).name, source="gog")
+        for legendary in (cfg / "legendaryConfig" / "legendary" / "installed.json",
+                          home / ".config" / "legendary" / "installed.json"):
+            try:
+                data = json.loads(legendary.read_text(encoding="utf-8")) if legendary.is_file() else {}
+            except (OSError, ValueError):
+                data = {}
+            for it in (data.values() if isinstance(data, dict) else []):
+                path = it.get("install_path") if isinstance(it, dict) else None
+                if path and Path(path).is_dir():
+                    exe = it.get("executable") or ""
+                    yield GameEntry(path=str(Path(path)), title=it.get("title") or Path(path).name, source="epic",
+                                    exe=str(Path(path) / exe) if exe else "")
+
+
+def linux_folders() -> List[str]:
+    """Папки, где в Linux обычно лежат игры не из Steam: ~/Games (Heroic, Lutris), ~/Games/Heroic."""
+    if sys.platform == "win32":
+        return []
+    home = Path.home()
+    return [str(d) for d in (home / "Games", home / "Games" / "Heroic", home / "GOG Games") if d.is_dir()]
 
 
 def ubisoft_games() -> Iterator[GameEntry]:
@@ -369,21 +444,65 @@ def xbox_games() -> Iterator[GameEntry]:
             yield GameEntry(path=str(content if content.is_dir() else c), title=c.name, source="xbox")
 
 
+#: «Установлена в Windows»: сколько ждать одну папку и весь список (issue #6: у пользователя список
+#: программ читался 27 минут — сетевые диски, спящие диски, пропавшие флешки отвечают десятками секунд)
+REGISTRY_PATH_TIMEOUT = 3.0
+REGISTRY_BUDGET = 30.0
+
+
+def _with_timeout(fn: Callable, arg, timeout: float):
+    """``fn(arg)`` в фоновом потоке: зависший диск не держит поиск игр. (готово, результат)."""
+    import threading
+    box: list = []
+
+    def work() -> None:
+        try:
+            box.append(fn(arg))
+        except Exception:  # noqa: BLE001
+            box.append(None)
+
+    t = threading.Thread(target=work, name="library-probe", daemon=True)
+    t.start()
+    t.join(timeout)
+    return (bool(box), box[0] if box else None)
+
+
+def _registry_engine(p: Path) -> str:
+    return quick_engine(p) if p.is_dir() else ""
+
+
 def registry_games() -> Iterator[GameEntry]:
-    """Установленные программы Windows — только папки с игровым движком."""
+    """Установленные программы Windows — только папки с игровым движком. Папки на сетевых и
+    отключённых дисках не открываются, каждая — не дольше :data:`REGISTRY_PATH_TIMEOUT`, весь список —
+    не дольше :data:`REGISTRY_BUDGET`."""
     keys = [("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
             ("HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
             ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Uninstall")]
+    local = {str(d)[0].upper() for d in _drives()}
+    started = time.monotonic()
+    seen = set()
     for hive, sub in keys:
         for key in _reg_subkeys(hive, sub):
             vals = _reg_values(hive, sub + "\\" + key)
-            path = vals.get("InstallLocation") or ""
-            if not path or len(path) < 4:
-                continue
-            p = Path(path.strip('"'))
-            if not p.is_dir() or _is_system(p):
-                continue
-            if quick_engine(p):
+            path = (vals.get("InstallLocation") or "").strip().strip('"')
+            if not path or len(path) < 4 or path.startswith(("\\\\", "//")):
+                continue                          # сетевая папка
+            if sys.platform == "win32" and local and path[:1].upper() not in local:
+                continue                          # сетевой диск, привод, отключённая флешка
+            p = Path(path)
+            if len(p.parts) < 2 or _is_system(p) or _norm(p) in seen:
+                continue                          # корень диска, системное, повтор
+            seen.add(_norm(p))
+            if time.monotonic() - started > REGISTRY_BUDGET:
+                log.warning("Установленные программы: проверка заняла больше %.0f с — остальные пропущены",
+                            REGISTRY_BUDGET)
+                return
+            t0 = time.monotonic()
+            done, engine = _with_timeout(_registry_engine, p, REGISTRY_PATH_TIMEOUT)
+            if time.monotonic() - t0 > 1.0:
+                log.info("Установленные программы: папка %s отвечала %.1f с%s", p, time.monotonic() - t0,
+                         "" if done else " — пропущена")
+            if done and engine:
                 yield GameEntry(path=str(p), title=vals.get("DisplayName") or p.name, source="registry")
 
 
@@ -456,11 +575,31 @@ def find_root(path: Path) -> Optional[Path]:
             break
     if found is not None:
         return found
+    return _single_game_below(p, 3)
+
+
+_OTHER_OS_DIRS = re.compile(r"^(linux|mac|macos|osx|android)(\b|[_\-\s]|$)", re.I)
+
+
+def _single_game_below(p: Path, depth: int) -> Optional[Path]:
+    """Единственная игра под папкой-обёрткой: раздачи кладут игру на 2–3 уровня вглубь
+    (``Раздача/Игра.v1.2/Игра/Игра.exe``), а сборки с джемов — по папкам ``Windows``/``Linux``/``Mac``."""
     try:
-        kids = [c for c in p.iterdir() if c.is_dir() and quick_engine(c) in SUPPORTED]
+        dirs = [c for c in p.iterdir()
+                if c.is_dir() and not c.name.startswith((".", "$")) and not _NOT_GAME_DIRS.match(c.name)]
     except OSError:
-        kids = []
-    return kids[0] if len(kids) == 1 else None
+        return None
+    kids = [c for c in dirs if quick_engine(c) in SUPPORTED]
+    if len(kids) > 1:                       # одна игра под разные системы — берём сборку для Windows
+        windows = [c for c in kids if not _OTHER_OS_DIRS.match(c.name)]
+        kids = windows if len(windows) == 1 else kids
+    if kids:
+        return kids[0] if len(kids) == 1 else None
+    if depth <= 1:
+        return None
+    deeper = [g for g in (_single_game_below(c, depth - 1) for c in dirs
+                          if not _OTHER_OS_DIRS.match(c.name)) if g is not None]
+    return deeper[0] if len(deeper) == 1 else None
 
 
 # ---------------------------------------------------------------- сборка списка
@@ -468,7 +607,8 @@ def find_root(path: Path) -> Optional[Path]:
 _PRIORITY = ["steam", "gog", "epic", "ubisoft", "itch", "xbox", "registry", "folder", "manual", "russified"]
 
 SOURCES: List[Tuple[str, Callable[[], Iterable[GameEntry]]]] = [
-    ("steam", steam_games), ("gog", gog_games), ("epic", epic_games), ("ubisoft", ubisoft_games),
+    ("steam", steam_games), ("gog", gog_games), ("epic", epic_games), ("heroic", heroic_games),
+    ("ubisoft", ubisoft_games),
     ("itch", itch_games), ("xbox", xbox_games), ("registry", registry_games),
 ]
 
@@ -513,7 +653,7 @@ def discover(extra_folders: Iterable[str] = (), manual: Iterable[str] = (), russ
         log.info("источник %s: %.2f с", name, time.monotonic() - started)
     if status:
         status("Папки поиска")
-    for e in folder_games(extra_folders):
+    for e in folder_games([*extra_folders, *linux_folders()]):
         add(e)
 
     out: List[GameEntry] = []

@@ -112,6 +112,31 @@ def _good(term: str, tr: Optional[str]) -> bool:
     return not any(w.lower() in words for w in re.findall(r"[A-Za-z]{3,}", tr))
 
 
+_NAME = r"(?:[ァ-ヺー]{3,12}|[一-鿿々]{1,4}[ぁ-ゖ]{2,4}?)"
+_SUBJECT = re.compile(r"^(" + _NAME + r")(?=[はがも])")
+_MENTION = re.compile(r"の(" + _NAME + r")(?=[はがもにとのへをで])")
+
+
+def _recurrent_subjects(entries: List[Entry]) -> Counter:
+    """Require different sentences and an independent mention after の.
+
+    A repeated subject alone can just as easily be a verb or ordinary noun.
+    Do not infer names from menus, system strings or repeated dialogue copies.
+    """
+    subjects = Counter()
+    seen, mentions = set(), set()
+    for e in entries:
+        if e.kind not in (TextKind.DIALOGUE, TextKind.NARRATION):
+            continue
+        line = markup.plain_text(e.source).strip().lstrip("「『")
+        match = _SUBJECT.match(line)
+        if match and line not in seen:
+            subjects[match[1]] += 1
+            seen.add(line)
+        mentions.update(_MENTION.findall(line))
+    return Counter({name: n for name, n in subjects.items() if n >= 3 and name in mentions})
+
+
 def build(entries: List[Entry], translator, glossary: Dict[str, str]) -> Dict[str, str]:
     """Термины игры с переводами, которых ещё нет в ``glossary`` (глоссарий проекта: прошлые запуски и
     правка пользователя важнее). Жанровые термины — из правил жанра, остальные — переводчиком, одним
@@ -123,6 +148,18 @@ def build(entries: List[Entry], translator, glossary: Dict[str, str]) -> Dict[st
             if not glossary.get(k):
                 out[k] = v
     found = collect(sources)
+    reading = getattr(translator, "japanese_name", None)
+    if reading and getattr(translator, "source_lang", None) == "ja":
+        for term, _ in _recurrent_subjects(entries).most_common(24):
+            if glossary.get(term) or term in out:
+                continue
+            try:
+                translated = reading(term)
+            except Exception as exc:
+                log.warning("Не удалось получить чтение японского имени: %s", exc)
+                break
+            if translated:
+                out[term] = translated
     todo = [t for t, _ in found.most_common(MAX_TERMS) if not glossary.get(t) and t not in out]
     if not todo:
         return out
@@ -160,6 +197,74 @@ def _outside_markup(text: str, fn) -> str:
     return "".join(c if is_tag else fn(c) for is_tag, c in markup.split_by_markup(text))
 
 
+_LABEL = re.compile(r"[A-Z][a-z]+ [A-Z][a-z]+")
+_UI_LINE = re.compile(r"[A-Za-z]+(?: [A-Za-z]+){2,7}")
+_RU_LINE = re.compile(r"[А-Яа-яЁё]+(?: [А-Яа-яЁё]+){1,9}")
+_ADJ = re.compile(r"[а-яё]{3,}(ый|ой|ий|ая|яя|ое|ее|ые|ие)")
+
+
+def _ui_labels(entries: List[Entry], forced: Dict[str, str]) -> int:
+    """Согласовать подпись предмета и повторные упоминания в том же файле UI.
+
+    Нужны два разных действия с одинаковой парой слов, точное совпадение
+    существительного и одинаковое окончание прилагательного. Не склоняем
+    слова по догадке и не сохраняем контекстную поправку в общей памяти.
+    """
+    labels = {}
+    existing = set()
+    prompts = []
+    for e in entries:
+        if not e.scene or e.speaker or e.kind not in (TextKind.UI, TextKind.ITEM_NAME):
+            continue
+        if _LABEL.fullmatch(e.source):
+            key = (e.scene, e.source.lower())
+            labels.setdefault(key, set()).add(e.translation.lower())
+            existing.add((e.scene, e.translation.lower()))
+        elif (e.kind == TextKind.UI and _UI_LINE.fullmatch(e.source) and _RU_LINE.fullmatch(e.translation)
+              and not e.notes.get("edited") and not e.notes.get("official")
+              and not e.notes.get("translation_origin")):
+            prompts.append(e)
+
+    hits = {}
+    for e in prompts:
+        words = e.source.lower().split()
+        keys = [(e.scene, a + " " + b) for a, b in zip(words, words[1:])]
+        matches = [key for key in keys if key in labels]
+        if len(matches) != 1 or len(labels[matches[0]]) != 1:
+            continue
+        key = matches[0]
+        label, = labels[key]
+        if not _RU_LINE.fullmatch(label) or len(label.split()) != 2:
+            continue
+        adj, noun = label.split()
+        ending = _ADJ.fullmatch(adj)
+        ru = e.translation.lower().split()
+        if not ending or ru.count(noun) != 1 or not ru.index(noun):
+            continue
+        i = ru.index(noun) - 1
+        old = ru[i]
+        if (old == adj or not _ADJ.fullmatch(old) or not old.endswith(ending[1])
+                or (e.scene, old + " " + noun) in existing
+                or any(v and k.lower() in e.source.lower() for k, v in forced.items())):
+            continue
+        parts = e.translation.split()
+        parts[i] = match_case(adj, parts[i])
+        value = " ".join(parts)
+        if e.max_length and len(value) > e.max_length and not e.notes.get("fits_at_runtime"):
+            continue
+        hits.setdefault((key, old), []).append((e, value))
+
+    changed = 0
+    for (key, _), group in hits.items():
+        if len({e.source.lower() for e, _ in group}) < 2:
+            continue
+        for e, value in group:
+            e.translation = value
+            e.notes["ui_term_source"] = key[1]
+            changed += 1
+    return changed
+
+
 def polish(project, terms: Dict[str, str]) -> int:
     """Довести готовые переводы проекта: английские остатки терминов — переводом термина, жанровые основы
     — по правилам жанра. Возвращает, сколько переводов изменилось."""
@@ -169,6 +274,8 @@ def polish(project, terms: Dict[str, str]) -> int:
     forced = {k: v for k, v in terms.items() if v}
     changed = 0
     for e in entries:
+        if e.notes.get("edited") or e.notes.get("official") or e.notes.get("translation_origin") == "interface":
+            continue
         tr = e.translation
         if forced:
             tr = apply_glossary(tr, {k: v for k, v in forced.items() if k.lower() in e.source.lower()})
@@ -177,6 +284,8 @@ def polish(project, terms: Dict[str, str]) -> int:
         if tr != e.translation and markup.same_markup(e.source, tr):
             e.translation = tr
             changed += 1
+    if getattr(project, "meta", {}).get("source_lang", "en") == "en":
+        changed += _ui_labels(entries, getattr(project, "forced_glossary", {}))
     return changed
 
 

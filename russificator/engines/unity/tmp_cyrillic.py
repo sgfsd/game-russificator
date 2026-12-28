@@ -54,6 +54,8 @@ class FontReport:
     added: int = 0
     error: str = ""
     missing_after: List[str] = field(default_factory=list)
+    asset: Optional[Tuple[str, int]] = None
+    advances: Dict[str, float] = field(default_factory=dict, repr=False)
 
 
 # ---------- рендер SDF ----------
@@ -755,7 +757,11 @@ def _patch_env(env, path: Path, gen, need: Set[str], write: Callable[[Path, byte
         try:
             data = font_bytes(tree["m_FontData"])
             new = cyrillic.add_cyrillic(data, need)
+            from . import ugui_layout
+            rep.asset = (obj.assets_file.name.lower(), obj.path_id)
+            rep.advances = ugui_layout.advances(data if new is None else new)
             if new is None:
+                reports.append(rep)
                 continue
             from ...fonts import sfnt
             rep.added = len(cyrillic.missing(sfnt.Font(data), need))
@@ -789,6 +795,9 @@ def _patch_env(env, path: Path, gen, need: Set[str], write: Callable[[Path, byte
             mats = [(o, t) for o, t in materials
                     if o.assets_file is tex_obj.assets_file and _material_texture_id(t) == tex_obj.path_id]
             added = patch_font(font, texture, mats, need, source=source, only_new_area=dynamic)
+            from . import tmp_layout
+            rep.asset = (obj.assets_file.name.lower(), obj.path_id)
+            rep.advances = tmp_layout.advances(font.tree)
             if not added:
                 continue
             obj.save_typetree(font.tree)
@@ -998,6 +1007,10 @@ def legacy_boxes(tree: dict, alpha) -> Dict[str, "cyrillic.GlyphBox"]:
             x0 = int(round(float(uv["x"]) * W))
             x1 = int(round((float(uv["x"]) + float(uv["width"])) * W))
             crop = alpha[max(0, r0):r1, max(0, x0):x1] >= 0.5
+            # Unity CharacterInfo.uv starts at the lower-left vertex. A
+            # negative height means the stored rows run upside down.
+            if yb < ya:
+                crop = crop[::-1]
             mask = crop if crop.size and crop.any() else None
         out[chr(code)] = cyrillic.GlyphBox(max(0.0, float(v["width"]) - 2 * pad), max(0.0, h - 2 * pad),
                                            float(v["x"]) + pad, top - pad, float(r["advance"]), mask)
@@ -1085,7 +1098,9 @@ def patch_legacy_font(tree: dict, texture, need: Iterable[str]) -> int:
             bh, bw = g.bitmap.shape
             region = alpha[py:py + bh, px:px + bw]
             np.maximum(region, g.bitmap, out=region)
-            entry["uv"] = {"x": px / W, "y": 1 - py / H, "width": bw / W, "height": -bh / H}
+            # The renderer supplies a top-down bitmap. Its lower left is
+            # at py + bh and the top edge has the larger texture V.
+            entry["uv"] = {"x": px / W, "y": 1 - (py + bh) / H, "width": bw / W, "height": bh / H}
             entry["vert"] = {"x": float(round(g.bearing_x) - 1), "y": float(round(g.bearing_y) + 1),
                              "width": float(bw), "height": float(-bh)}
         rects.append(entry)

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.universal import Entry, EntryStatus, TextKind
-from . import layout, plugin_text
+from . import langtable, layout, plugin_text
 
 TABLE_FILES = {
     "Actors": [("name", TextKind.CHARACTER_NAME), ("nickname", TextKind.CHARACTER_NAME),
@@ -104,6 +104,9 @@ def extract(game_root: Path) -> Tuple[List[Entry], List[str], Dict[str, Any]]:
     if isinstance(sysdata, dict):
         _system(sysdata, entries)
     _plugins_extract(game_root, entries, warnings)
+    # «\tl{Ключ}» — текст не здесь, а в таблице языков VisuStella: переводится таблица, код остаётся кодом
+    entries = [e for e in entries if not langtable.only_codes(e.source)]
+    entries += langtable.extract(ddir, _eid)
     return entries, warnings, {"data_dir": str(ddir)}
 
 
@@ -191,7 +194,7 @@ def _event_list(cmds: List[Any], prefix: str, out: List[Entry]) -> None:
                 out.append(Entry(id=_eid(key), source=text,
                                  kind=TextKind.DIALOGUE if code == 101 else TextKind.NARRATION,
                                  speaker=speaker, neighbors=context[-2:], target_key=key,
-                                 notes={"lines": len(lines), "face": face}))
+                                 notes=message_notes(lines, face)))
                 context.append(text)
             i = j
             continue
@@ -227,28 +230,41 @@ _TABLE_RE = re.compile(r"\s-{2,}\s|\t| {3,}\S")
 _SENTENCE_END_RE = re.compile(r"[.!?…:;\"»)\]]\s*$|\\[{}!|.^]\s*$")
 
 
-def _keeps_break(prev: str, nxt: str, scroll: bool) -> bool:
-    """Перенос строки — часть вёрстки (оставить), а не просто конец строки окна (заменить пробелом)."""
+def _keeps_break(prev: str, nxt: str, scroll: bool, width: int = 0, *, preserve_wait: bool = True) -> bool:
+    """Перенос строки — часть вёрстки (оставить), а не просто конец строки окна (заменить пробелом).
+    ``width`` — длина самой длинной строки блока."""
     a, b = prev.strip(), nxt.strip()
+    if preserve_wait and (layout.wait_row(a) or layout.wait_row(b)):
+        return True
     if not a or not b or a.endswith(":") or _LIST_ITEM_RE.match(b) or _TABLE_RE.search(a) or _TABLE_RE.search(b):
         return True
     if scroll:
-        # бегущая строка: каждая строка своя, кроме продолжения фразы со строчной буквы
-        return not (not _SENTENCE_END_RE.search(a) and b[:1].islower())
+        # бегущая строка: каждая строка своя, кроме продолжения фразы со строчной буквы. Продолжение —
+        # только после длинной строки (автор перенёс, потому что место кончилось; строка окна — от ~40 знаков): короткие строки
+        # подряд — список титров («games for idiots», «from youtube»), их не склеивать в абзац
+        return not (not _SENTENCE_END_RE.search(a) and b[:1].islower() and len(a) >= max(0.6 * width, 28))
     return False
 
 
-def join_lines(lines: List[str], scroll: bool = False) -> str:
+def message_notes(lines: List[str], face: bool) -> Dict[str, Any]:
+    notes = {"lines": len(lines), "face": face}
+    if any(layout.wait_row(line) for line in lines):
+        notes["previous_layout"] = join_lines(lines, preserve_wait=False)
+    return notes
+
+
+def join_lines(lines: List[str], scroll: bool = False, *, preserve_wait: bool = True) -> str:
     """Строки окна -> текст для перевода. Перенос внутри фразы — пробел (переводчик видит фразу
     целиком, а не обрывки по 40 знаков); перенос вёрстки (список, «Имя --- роль», строка на «:»,
     пустая строка, строки бегущего текста) остаётся переносом."""
     out = ""
     prev = None
+    width = max([len(ln.strip()) for ln in lines] or [0])
     for ln in lines:
         cur = ln.strip()
         if prev is None:
             out = cur
-        elif _keeps_break(prev, ln, scroll):
+        elif _keeps_break(prev, ln, scroll, width, preserve_wait=preserve_wait):
             out += "\n" + cur
         elif cur:
             out = f"{out} {cur}" if out and not out.endswith("\n") else out + cur
@@ -293,6 +309,135 @@ def _system(sysdata: Dict[str, Any], out: List[Entry]) -> None:
             add(f"System.json|{group}|{k}", v, TextKind.UI)
 
 
+# ---------- ссылки: строки, по которым ищут код и плагины ----------
+
+#: тег заметки: «<Element: Fire>», «<Ingredient: Old Key, 2>», «<Hide in Menu>»
+_NOTE_TAG_RE = re.compile(r"<\s*([^<>:/\n]{1,60}?)\s*(?::\s*([^<>\n]{0,200}))?>")
+#: блок заметки «<Tag>…</Tag>»: внутри — строки-значения
+_NOTE_BLOCK_RE = re.compile(r"<\s*([^<>/:\n]{1,60})\s*>([\s\S]{0,4000}?)<\s*/\s*\1\s*>")
+
+
+def collect_refs(game_root: Path):
+    """Ссылки игры (см. ``translation.refs``): литералы JS плагинов и скриптов событий, нетекстовые параметры
+    плагинов и аргументы их команд, теги заметок и комментариев, имена событий. Имя предмета, совпавшее с
+    ``<Ingredient: Old Key>`` или с ``"Old Key"`` в коде плагина, в данных остаётся английским — его покажет
+    по-русски словарь показа, а плагин по-прежнему найдёт свой предмет."""
+    from ...translation import refs as _refs
+    from . import display
+    out = _refs.Refs()
+    ddir = data_dir(game_root)
+
+    def code(script: Any) -> None:
+        if isinstance(script, str) and script.strip():
+            for _s, _e, quote, raw in display._js_tokens(script):
+                if quote != "`" or "${" not in raw:
+                    out.add(display.js_unescape(raw), _refs.CODE)
+
+    def note(text: Any) -> None:
+        if not isinstance(text, str) or "<" not in text:
+            return
+        for m in _NOTE_TAG_RE.finditer(text):
+            out.add(m.group(1), _refs.KEY)
+            if m.group(2):
+                out.add(m.group(2), _refs.KEY)
+                out.update(re.split(r"\s*[,;]\s*", m.group(2)), _refs.KEY)
+        for m in _NOTE_BLOCK_RE.finditer(text):
+            for line in m.group(2).splitlines():
+                out.add(line, _refs.KEY)
+                out.add(line.split(":", 1)[-1], _refs.KEY)
+
+    def params(value: Any) -> None:
+        for p, leaf in plugin_text.walk(value, []):
+            if not plugin_text.is_text(plugin_text.key_name(p), leaf):
+                out.add(leaf, _refs.KEY)
+                if plugin_text._CODE_VALUE.search(leaf or ""):
+                    code(leaf)
+
+    def commands(cmds: Any) -> None:
+        for cmd in cmds if isinstance(cmds, list) else []:
+            if not isinstance(cmd, dict):
+                continue
+            c, p = cmd.get("code"), cmd.get("parameters") or []
+            if c in (355, 655) and p:
+                code(p[0])
+            elif c == 111 and len(p) > 1 and p[0] == 12:          # условие «скрипт»
+                code(p[1])
+            elif c == 122 and len(p) > 4 and p[3] == 4:           # переменная = скрипт
+                code(p[4])
+            elif c == 356 and p and isinstance(p[0], str):        # команда плагина MV: «AddQuest Find the Key»
+                words = p[0].split()
+                out.add(p[0], _refs.KEY)
+                if len(words) > 1:
+                    out.add(p[0].split(None, 1)[1], _refs.KEY)
+                out.update(words, _refs.KEY)
+            elif c == 357 and len(p) > 3 and isinstance(p[3], dict):  # команда плагина MZ
+                params(p[3])
+            elif c in (108, 408) and p:                          # комментарий — теги плагинов событий
+                note(p[0])
+
+    for f in sorted(ddir.glob("*.json")) if ddir.is_dir() else []:
+        try:
+            data = json.loads(f.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        rows = data if isinstance(data, list) else [data]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            note(row.get("note"))
+            commands(row.get("list"))
+            for page in row.get("pages") or []:
+                if isinstance(page, dict):
+                    commands(page.get("list"))
+            for ev in row.get("events") or []:
+                if isinstance(ev, dict):
+                    note(ev.get("note"))
+                    out.add(ev.get("name"), _refs.NAME)
+                    for page in ev.get("pages") or []:
+                        if isinstance(page, dict):
+                            commands(page.get("list"))
+    path = _plugins_js(game_root)
+    enabled: List[str] = []
+    if path.is_file():
+        try:
+            plugins = layout.plugin_list(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            plugins = []
+        for plug in plugins:
+            if isinstance(plug, dict) and plug.get("status") and plug.get("name") != RUNTIME_PLUGIN:
+                enabled.append(str(plug.get("name")))
+                params(plug.get("parameters") or {})
+    base = game_root / "www" if (game_root / "www").is_dir() else game_root
+    scripts = [base / "js" / "plugins" / f"{n}.js" for n in enabled]
+    if (base / "js").is_dir():
+        scripts += [f for f in sorted((base / "js").glob("*.js")) if not display._CORE_JS.match(f.name)]
+    for js in scripts:
+        try:
+            if js.is_file() and js.stat().st_size <= 8_000_000:
+                code(js.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            continue
+    return out
+
+
+def message_key(key: str) -> bool:
+    """Реплика окна сообщений, бегущая строка или ``$gameMessage.add("…")`` из скрипта события: по ним код
+    не ищет, они всегда пишутся в файлы."""
+    return "|msg" in key or "|scroll" in key or "|script" in key
+
+
+def written_to_files(e, safe: bool = False) -> bool:
+    """Перевод записи вписывается в файлы данных (иначе — только в словарь показа). Ссылки (строка
+    встречается в коде, заметках, нетекстовых параметрах) — нет; в безопасном режиме — только реплики.
+    Таблица языков VisuStella хранит ключи отдельно: туда перевод пишется всегда."""
+    key = e.target_key or ""
+    if key.split("|", 1)[0] in langtable.NAMES:
+        return True
+    if safe:
+        return message_key(key)
+    return message_key(key) or not (e.notes or {}).get("ref")
+
+
 # ---------- внедрение ----------
 
 def version_of(game_root: Path) -> str:
@@ -307,6 +452,11 @@ ORIG_FILE = "Russificator_orig.json"
 def inject(game_root: Path, project, version: Optional[str] = None) -> Tuple[int, List[str]]:
     count, warnings = _inject(game_root, project, version)
     _write_originals(game_root, project.backup)
+    from . import display
+    try:
+        count += display.write(game_root, project)
+    except Exception as exc:  # noqa: BLE001 — без словаря показа игра остаётся рабочей
+        warnings.append(f"Словарь надписей из кода и плагинов не записан: {exc}")
     return count, warnings
 
 
@@ -329,14 +479,19 @@ def _inject(game_root: Path, project, version: Optional[str] = None) -> Tuple[in
     ddir = data_dir(game_root)
     box = layout.box_for(version or version_of(game_root), game_root)
     warnings: List[str] = []
+    safe = bool(project.meta.get("safe_mode"))
     done = {e.target_key: e for e in project.entries
-            if e.translation and e.status in (EntryStatus.TRANSLATED, EntryStatus.APPROVED)}
+            if e.translation and e.status in (EntryStatus.TRANSLATED, EntryStatus.APPROVED)
+            and written_to_files(e, safe)}
     if not done:
         return 0, ["Нет переведённых строк — нечего внедрять."]
     by_file: Dict[str, Dict[str, Entry]] = {}
     for key, e in done.items():
         by_file.setdefault(key.split("|", 1)[0], {})[key] = e
     count = _plugins_inject(game_root, by_file.pop("plugins.js", {}), project.backup, warnings)
+    by_file.pop("dict", None)                    # словарь показа: не файл данных, пишется отдельно (display.write)
+    for name in langtable.NAMES:
+        count += langtable.inject(ddir, by_file.pop(name, {}), project.backup)
     names = name_map(project)
 
     for fname, keys in by_file.items():
@@ -438,10 +593,9 @@ def _apply_list(cmds: List[Any], prefix: str, keys: Dict[str, Entry],
                 box = box or layout.DEFAULTS["mv"]
                 # окно не уже, чем английские строки оригинала (игра могла расширить окно)
                 english = max(layout.text_width(str((b.get("parameters") or [""])[0]), box) for b in block)
-                lines = layout.wrap(translate_nameboxes(e.translation, names or {}), box,
-                                    face=code == 101 and bool((e.notes or {}).get("face")),
-                                    scroll=code == 105, min_width=english)
                 originals = [str((b.get("parameters") or [""])[0]) for b in block]
+                text = layout.restore_wait_rows(originals, translate_nameboxes(e.translation, names or {}))
+                lines = layout.wrap(text, box, face=bool((e.notes or {}).get("face")), min_width=english)
                 lead = 0
                 while lead < len(originals) and not originals[lead].strip():
                     lead += 1                   # пустые строки сверху — автор центрировал текст по высоте

@@ -29,6 +29,8 @@ from ..core.universal import Entry, EntryStatus, TextKind, TranslationProject
 from . import filters, keys, lang, markup, terms
 from .base import Translator, TranslatorError
 from .glossary import GlossaryBuilder, apply_glossary
+from .interface import interface_translation
+from .keys import commands_changed
 from . import edges
 from .length import over_limit, validate_length, was_trimmed
 from .memory import TranslationMemory
@@ -58,8 +60,19 @@ class ServiceStats:
 Key = Tuple[str, Optional[str]]
 
 
+def memory_key(translator: Translator, entry: Entry, stamp: str = "") -> Key:
+    """Keep previews and full runs in the same prompt-specific memory partition."""
+    speaker = entry.speaker if translator.context_aware else None
+    if stamp:
+        speaker = (speaker or "") + "\x1fterms:" + stamp
+    return entry.source, speaker
+
+
 class TranslationService:
     SAVE_EVERY = 30.0  # секунд между сохранениями проекта
+    #: сохранение по ходу — не больше этой доли времени: проект в сотни тысяч строк (1001 vies — 250 МБ)
+    #: пишется полминуты, и раз в 30 с перевод стоял бы половину времени
+    SAVE_SHARE = 0.1
 
     def __init__(self, translator: Translator, memory: Optional[TranslationMemory] = None,
                  on_progress: Optional[ProgressFn] = None, cancel: Optional[threading.Event] = None,
@@ -72,7 +85,8 @@ class TranslationService:
         self._failed: Dict[Key, List[Entry]] = {}
 
     def _key(self, e: Entry) -> Key:
-        return (e.source, e.speaker if self.tr.context_aware else None)
+        stamp = e.notes.get("term_context", "") if getattr(self.tr, "term_context", None) else ""
+        return memory_key(self.tr, e, stamp)
 
     # ---------- основной проход ----------
 
@@ -89,10 +103,40 @@ class TranslationService:
             project.glossary.update(terms.build(project.entries, self.tr,
                                                 {**project.glossary, **project.forced_glossary}))
         glossary = {**project.glossary, **project.forced_glossary}
+        term_context = getattr(self.tr, "term_context", None)
 
         groups: Dict[Key, List[Entry]] = {}
         src = project.meta.get("source_lang") or "en"
         for e in project.entries:
+            # The same word in dialogue, a choice and a menu can require different translations.
+            # Resolve typed labels before deduplication, old project values and memory lookup.
+            if e.translation and (e.notes.get("edited") or e.notes.get("official")):
+                continue
+            role = e.notes.get("ui_role")
+            identity = role if role in ("credit_name", "character_name") else None
+            if (identity or e.notes.get("product_identity")) and not project.forced_glossary.get(e.source.strip()):
+                # Engine metadata is still visible in the project, including the reason for a skip.
+                e.status, e.translation = EntryStatus.SKIPPED, None
+                e.notes["translation_origin"] = identity or "product_identity"
+                stats.skipped += 1
+                continue
+            if e.status != EntryStatus.SKIPPED and not project.forced_glossary.get(e.source.strip()):
+                label = interface_translation(e, src)
+                if label and markup.same_markup(e.source, label):
+                    e.notes["translation_origin"] = "interface"
+                    self._assign([e], label, True)
+                    stats.translated += 1
+                    continue
+            if term_context and e.status != EntryStatus.SKIPPED:
+                # A merged response and a translation-memory hit must be
+                # validated against the same prompt. Edits were handled above.
+                stamp = term_context(e.source, glossary)
+                if stamp != e.notes.get("term_context", ""):
+                    if stamp:
+                        e.notes["term_context"] = stamp
+                    else:
+                        e.notes.pop("term_context", None)
+                    e.status, e.translation = EntryStatus.NEW, None
             if e.status not in (EntryStatus.NEW, EntryStatus.FAILED):
                 continue
             if (not lang.translatable(e.source, src) or markup.is_cyrillic(e.source)
@@ -125,14 +169,14 @@ class TranslationService:
             stale = getattr(self.tr, "stale", None)          # переводчик сам знает свой прошлый брак
             hits = {k: v for k, v in hits.items()           # обрезанное прошлым жёстким лимитом — заново
                     if not filters.is_transliteration(k[0], v) and not was_trimmed(k[0], v)
+                    and not commands_changed(k[0], v)
                     and not (stale is not None and stale(k[0], v))}
             for key, tr in hits.items():
-                if tr == key[0] and filters.is_name_word(key[0]):
-                    continue                             # имя («Tom») прошлые версии оставляли латиницей
-                if tr == key[0]:                         # запомнено «оставить как есть» (инициалы, буквы)
-                    for e in pending.pop(key):
-                        e.status = EntryStatus.SKIPPED
-                    stats.skipped += 1
+                unchanged = edges.unchanged_action(key[0], tr, src)
+                if unchanged == "retry" or (tr == key[0] and filters.is_name_word(key[0])):
+                    continue  # legacy echoes must not block a fresh translation
+                if unchanged == "skip":
+                    self._skip_unchanged(pending.pop(key), stats)
                     continue
                 tr = markup.normalize_layout(key[0], tr)    # записи прошлых версий — тоже в порядок
                 checked, why = edges.check(key[0], tr, pending[key][0].speaker, src)
@@ -166,13 +210,14 @@ class TranslationService:
         self.on_progress(0, stats.unique_total,
                          f"К переводу {stats.unique_total} уникальных строк"
                          + (f" (ещё {stats.from_memory} взято из памяти)" if stats.from_memory else ""))
-        if not batches:
+        if not batches and not self._failed:
             self._polish(project, glossary)
             stats.seconds = time.monotonic() - started
             return stats
 
         done = 0
         last_save = time.monotonic()
+        save_cost = 0.0
         fatal: Optional[TranslatorError] = None
         with ThreadPoolExecutor(max_workers=self.tr.parallel) as pool:
             queue = list(batches)
@@ -206,11 +251,17 @@ class TranslationService:
                     self.on_progress(done, stats.unique_total,
                                      f"Перевод: {done} из {stats.unique_total}" + (f" · осталось ~{_eta(eta)}"
                                                                                    if done > 5 else ""))
-                    if time.monotonic() - last_save > self.SAVE_EVERY:
+                    if time.monotonic() - last_save > max(self.SAVE_EVERY, save_cost / self.SAVE_SHARE):
+                        t0 = time.monotonic()
                         project.save()
                         last_save = time.monotonic()
+                        save_cost = last_save - t0
                 if self.cancel.is_set():
                     queue.clear()
+        # пачки переводятся по нескольку разом и приходят вразнобой: трудные строки — снова в порядке игры,
+        # как при переводе по одной пачке
+        order = {k: i for i, k in enumerate(pending)}
+        self._failed = dict(sorted(self._failed.items(), key=lambda kv: order.get(kv[0], -1)))
         if fatal is None and not self.cancel.is_set() and self._failed:
             self._rescue(glossary, stats)
         for key, group in self._failed.items():
@@ -273,27 +324,43 @@ class TranslationService:
                 except Exception as exc:  # noqa: BLE001
                     log.warning("Запасной переводчик недоступен: %s", exc)
                     break
-            for key in list(self._failed):
-                if self.cancel.is_set():
-                    break
-                rep = self._failed[key][0]
-                self.on_progress(total - len(self._failed), total,
-                                 f"Повторный перевод трудных строк: {total - len(self._failed)} из {total}")
+            keys = list(self._failed)
+            reps = {key: self._failed[key][0] for key in keys}
+
+            def attempt(key: Key, translator=translator, by_segments=by_segments):
+                rep = reps[key]
                 try:
                     if by_segments:
-                        tr = translate_by_segments(translator, rep, glossary)
-                    else:
-                        tr = translator.translate([rep], glossary).get(rep.id)
+                        return translate_by_segments(translator, rep, glossary), None
+                    return translator.translate([rep], glossary).get(rep.id), None
                 except TranslatorError as exc:
-                    if exc.fatal and translator is self.tr:
-                        break  # основной переводчик больше не работает — дальше только запасной
-                    continue
+                    return None, exc
                 except Exception:  # noqa: BLE001
                     log.debug("повтор не удался", exc_info=True)
-                    continue
-                if tr:
-                    group = self._failed.pop(key)
-                    self._accept([key], {key: group}, {rep.id: tr}, glossary, stats)
+                    return None, None
+
+            # каждая строка — своим вызовом, как и раньше, поэтому их можно переводить разом (переводчик,
+            # который ведёт несколько пачек одновременно): принимаются они в прежнем порядке, и итог тот же
+            workers = max(1, int(getattr(translator, "parallel", 1) or 1))
+            pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 and len(keys) > 1 else None
+            futures = {key: pool.submit(attempt, key) for key in keys} if pool is not None else {}
+            try:
+                for key in keys:
+                    if self.cancel.is_set():
+                        break
+                    self.on_progress(total - len(self._failed), total,
+                                     f"Повторный перевод трудных строк: {total - len(self._failed)} из {total}")
+                    tr, exc = futures[key].result() if pool is not None else attempt(key)
+                    if exc is not None:
+                        if exc.fatal and translator is self.tr:
+                            break  # основной переводчик больше не работает — дальше только запасной
+                        continue
+                    if tr:
+                        group = self._failed.pop(key)
+                        self._accept([key], {key: group}, {reps[key].id: tr}, glossary, stats, translator)
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True, cancel_futures=True)
         if prepared_fallback:
             try:
                 self.fallback.close()
@@ -318,7 +385,8 @@ class TranslationService:
     # ---------- приём результата ----------
 
     def _accept(self, keys: List[Key], pending: Dict[Key, List[Entry]], result: Dict[str, str],
-                glossary: Dict[str, str], stats: ServiceStats) -> int:
+                glossary: Dict[str, str], stats: ServiceStats, model: Optional[Translator] = None) -> int:
+        model = model or self.tr
         forced = {k: v for k, v in glossary.items() if v}
         to_memory: Dict[Key, str] = {}
         for key in keys:
@@ -327,9 +395,17 @@ class TranslationService:
             tr = result.get(rep.id)
             if tr:
                 tr = markup.normalize_layout(rep.source, tr)
+            unchanged = edges.unchanged_action(rep.source, tr, self.tr.source_lang)
+            if unchanged == "skip":
+                self._skip_unchanged(group, stats)
+                to_memory[key] = rep.source
+                continue
+            if unchanged == "retry":
+                self._failed[key] = group
+                continue
             if tr is not None and tr.strip() and not markup.same_markup(rep.source, tr):
                 lost = markup.missing_markup(rep.source, tr)
-                retry = getattr(self.tr, "retry_markup", None)
+                retry = getattr(model, "retry_markup", None)
                 fixed = retry(rep, glossary, lost) if retry else None
                 fixed = markup.normalize_layout(rep.source, fixed) if fixed else None
                 tr = fixed if fixed and markup.same_markup(rep.source, fixed) else None
@@ -350,13 +426,22 @@ class TranslationService:
                 continue
             used = {k: v for k, v in forced.items() if k.lower() in rep.source.lower()}
             tr = edges.fix(rep.source, apply_glossary(tr, used) if used else tr)
-            ok, final = validate_length(rep, tr, self.tr)
+            ok, final = validate_length(rep, tr, model)
             if not ok:
                 stats.shortened += 1
+            if commands_changed(rep.source, final):
+                log.info("Нарушена структура таблицы команд в «%s»", rep.source[:60])
+                self._failed[key] = group
+                continue
             self._assign(group, final, ok)
+            if model is not self.tr:
+                for entry in group:
+                    entry.notes["fallback_translator"] = f"{type(model).__name__}:{model.cache_id}"
             to_memory[key] = final
             stats.translated += 1
-        if self.memory is not None and to_memory:
+        # The key belongs to the primary model (including its speaker and
+        # glossary). A recovery model must not populate that shared namespace.
+        if self.memory is not None and to_memory and model is self.tr:
             try:
                 by_ns: Dict[str, Dict[Key, str]] = {}
                 for key, tr in to_memory.items():
@@ -367,8 +452,7 @@ class TranslationService:
                 log.warning("Память переводов недоступна: %s", exc)
         return len(keys)
 
-    @staticmethod
-    def _polish(project: TranslationProject, glossary: Dict[str, str]) -> None:
+    def _polish(self, project: TranslationProject, glossary: Dict[str, str]) -> None:
         """Термины и жанровые слова — и в переводах из памяти и прошлых запусков (см. ``terms.polish``)."""
         try:
             n = terms.polish(project, glossary)
@@ -376,10 +460,26 @@ class TranslationService:
                 log.info("Термины игры поправлены в %d переводах", n)
         except Exception as exc:  # noqa: BLE001 — доводка не должна ронять перевод
             log.warning("Термины игры не применены: %s", exc)
+        if project.engine == "renpy" and not self.cancel.is_set():
+            from . import counts
+            try:
+                counts.prepare(project, getattr(self.tr, "probe_counts", None), self.cancel.is_set)
+            except Exception as exc:
+                log.warning("Не удалось проверить формы счётчиков: %s", exc)
+
+    @staticmethod
+    def _skip_unchanged(group: List[Entry], stats: ServiceStats) -> None:
+        for entry in group:
+            entry.status, entry.translation = EntryStatus.SKIPPED, None
+            entry.notes["translation_origin"] = "unchanged"
+        stats.skipped += 1
 
     @staticmethod
     def _assign(group: List[Entry], translation: str, approved: bool) -> None:
         for e in group:
+            e.notes.pop("fallback_translator", None)
+            if e.notes.get("translation_origin") == "unchanged":
+                e.notes.pop("translation_origin")
             e.translation = translation
             e.status = EntryStatus.APPROVED if approved else EntryStatus.TRANSLATED
 

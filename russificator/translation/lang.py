@@ -169,8 +169,15 @@ def with_inserts(text: str, lang: str) -> bool:
         return False
     if _native_words(plain_text(text or ""), lang):
         return True
-    return any(not tag and re.search(r"[A-Za-z]{3}", piece) and re.search(r"[a-z]", piece) and not has_cjk(piece)
-               for tag, piece in split_by_markup(text or ""))
+    # слово внутри кода цвета игры («按下[0Esc]以[2删除]…» — китайская строка с выделенным названием клавиши)
+    # — термин, а не речь на языке игры: свидетельством не считается
+    pieces, inside = [], False
+    for tag, piece in split_by_markup(text or ""):
+        if tag:
+            inside = bool(re.fullmatch(r"\[\d", piece)) or (inside and piece != "]")
+        elif not inside and not has_cjk(piece):
+            pieces.append(piece)
+    return any(re.search(r"[A-Za-z]{3}", piece) and re.search(r"[a-z]", piece) for piece in pieces)
 
 
 #: ещё служебные слова для :func:`_native_words` — не для определения языка: «in», «me», «so» есть и в других

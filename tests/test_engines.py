@@ -109,6 +109,118 @@ def test_rpyc_screen_expressions_give_their_strings():
     assert "quick" not in texts and "card" not in texts and "persistent.flashing" not in texts
 
 
+def test_rpyc_use_arguments_in_renpy8():
+    """Ren'Py 8 хранит аргументы use/call в renpy.parameter.ArgumentInfo (в 7 — renpy.ast). Assembly City:
+    «use stat("Moves", player.moves, …)» — путь .rpy подписи находил, а после компиляции .rpyc они пропадали.
+    Строка берётся так же, как в .rpy и в Ren'Py 7; имена файлов и стилей — нет."""
+    from russificator.engines.renpy import rpyc
+    for cls in ("renpy.parameter.ArgumentInfo", "renpy.ast.ArgumentInfo"):
+        tree = [
+            _sl_node(cls, arguments=[(None, '"Moves"'), (None, "player.moves"), (None, "player.moves_max")]),
+            _sl_node(cls, arguments=[(None, '"gui/heart.png"'), (None, '"hp_bar"'), ("style", '"card"')]),
+        ]
+        found, _ = rpyc.extract_texts(tree, "screens.rpy")
+        assert [f.text for f in found] == ["Moves"], cls
+
+
+def test_rpy_finds_what_rpyc_finds():
+    """Разбор .rpy (игры без .rpyc) — то же, что путь .rpyc; сверено на Assembly City, LearnToCodeRPG и
+    Katawa Shoujo RE, где раньше терялись: реплики с временными атрибутами «who @ attrs "…"», реплики с
+    именем-строкой «"Doctor" "…"», пункты внешнего меню после вложенного menu: и строки на несколько
+    строк файла (лексер Ren'Py склеивает их через пробел)."""
+    from russificator.engines.renpy import rpy_parse
+    src = '''label start:
+    annika @ laugh "Morning, sleepy head!"
+    commissioner happy @ smile 2 "Great choice!"
+    e@sad "Glued."
+    "Doctor" "We all understand."
+    "Doctor" "Second line."
+    "A # hash and it's fine."
+    menu:
+        "Choose an upgrade:"
+        "Moves +1
+        {tooltip}Increase your moves":
+            menu:
+                "Inner":
+                    pass
+        "Outer after nested" if ok:
+            pass
+    "Long line
+     continued here."
+    e "Say it" # don't join on this apostrophe
+    show eileen
+    "After."
+'''
+    found, _ = rpy_parse.extract_texts(src, "script.rpy")
+    assert [(f.kind, f.text, f.who, f.line) for f in found] == [
+        ("dialogue", "Morning, sleepy head!", "annika", 2),
+        ("dialogue", "Great choice!", "commissioner", 3),
+        ("dialogue", "Glued.", "e", 4),
+        ("dialogue", "We all understand.", '"Doctor"', 5),
+        ("name", "Doctor", None, 5),
+        ("dialogue", "Second line.", '"Doctor"', 6),
+        ("narration", "A # hash and it's fine.", None, 7),
+        ("narration", "Choose an upgrade:", None, 9),
+        ("choice", "Moves +1 {tooltip}Increase your moves", None, 10),
+        ("choice", "Inner", None, 13),
+        ("choice", "Outer after nested", None, 15),
+        ("narration", "Long line continued here.", None, 17),
+        ("dialogue", "Say it", "e", 19),
+        ("narration", "After.", None, 21),
+    ]
+
+
+def test_renpy_table_drops_broken_substitutions():
+    """Ren'Py вычисляет «[…]» как код: перевод «[Игрока.moves_max + 1]» (машинный переводчик, Assembly City)
+    ронял игру с NameError. Такой перевод в словарь игры не идёт — строка остаётся английской, игра цела;
+    правильные переводы, «[[» (просто скобка) и подстановки в другом порядке — идут."""
+    from russificator.core.universal import Entry, EntryStatus, TextKind
+    from russificator.engines.renpy.plugin import build_table, renpy_substitutions
+    assert renpy_substitutions("[[not] [a] [items[0]] [d[']']] [x + 1]") == ["[a]", "[items[0]]", "[d[']']]", "[x + 1]"]
+    assert renpy_substitutions("[игроку].draw_cards + 1] и [unclosed") == ["[игроку]", "[unclosed"]
+    pairs = [
+        ("Moves +1 from [player.moves_max] to [player.moves_max + 1]",
+         "Ходы +1 от [player.moves_max] [Игрока.moves_max + 1]"),                      # испорчено
+        ("Cards to [player.draw_cards + 1]", "Карты на руку [игроку].draw_cards + 1]"),  # испорчено
+        ("Hello", "[Привет]"),                                                         # лишняя подстановка
+        ("Moves: [player.moves_max + 1]", "Ходы: [player.moves_max + 1]"),
+        ("[a] then [b]", "сначала [b], потом [a]"),
+        ("Use [[brackets]", "Скобки [[тут]"),
+    ]
+    entries = [Entry(id=f"e{i}", source=s, kind=TextKind.UI, translation=t, status=EntryStatus.TRANSLATED)
+               for i, (s, t) in enumerate(pairs)]
+    dropped: list = []
+    table = build_table(entries, dropped)
+    assert dropped == [s for s, _ in pairs[:3]]
+    assert {s: table.get(s) for s, _ in pairs} == {s: (None if i < 3 else t) for i, (s, t) in enumerate(pairs)}
+
+
+def test_rpy_define_translatable_strings():
+    """«define config.name = _("…")» — путь .rpyc находит _() в коде define, разбор .rpy теперь тоже."""
+    from russificator.engines.renpy import rpy_parse
+    found, _ = rpy_parse.extract_texts('define config.name = _("Assembly City")\ndefine gui.x = "gui/x.png"\n', "o.rpy")
+    assert [(f.kind, f.text) for f in found if f.kind == "ui"] == [("ui", "Assembly City")]
+
+
+def test_rpy_unclosed_quote_does_not_swallow_the_script():
+    """Незакрытая кавычка (ошибка в скрипте) или тройные кавычки — строки дальше разбираются как раньше."""
+    from russificator.engines.renpy import rpy_parse
+    src = 'label a:\n    e "Broken\n' + '    e "Line."\n' * 50 + '    e """Triple\n    text"""\n    "End."\n'
+    texts = [f.text for f in rpy_parse.extract_texts(src, "s.rpy")[0]]
+    assert texts.count("Line.") == 50 and texts[-1] == "End."
+
+
+def test_rpyc_string_speaker_name():
+    """«"Doctor" "…"» в .rpyc: имя-строка — в словарь (Ren'Py переводит имя через translate_string), один раз."""
+    from russificator.engines.renpy import rpyc
+    tree = [_sl_node("renpy.ast.Say", who='"Doctor"', what="We all understand.", linenumber=1),
+            _sl_node("renpy.ast.Say", who='"Doctor"', what="Second line.", linenumber=2),
+            _sl_node("renpy.ast.Say", who="e", what="Hi.", linenumber=3)]
+    found, _ = rpyc.extract_texts(tree, "script.rpy")
+    assert [(f.kind, f.text) for f in found] == [
+        ("dialogue", "We all understand."), ("name", "Doctor"), ("dialogue", "Second line."), ("dialogue", "Hi.")]
+
+
 def test_renpy_show_text_splash_is_extracted():
     """Заставки «show text …» (предупреждение, вступление) — текст, а не картинка: в .rpyc строка
     лежит частями имени картинки text, в исходнике — после «show text»."""
@@ -132,7 +244,158 @@ def test_renpy_show_text_splash_is_extracted():
     assert [(f.kind, f.text) for f in found] == [("narration", warning), ("narration", "Welcome home.")]
 
 
-def _run_hook(tmp_path, table, translations=None):
+def test_renpy_json_data_strings(tmp_path, monkeypatch):
+    """Текст из JSON-данных игры (renpy.file + json.load) — в словарь; имена картинок, контуры SVG и
+    строки с полями str.format — нет. «{{color=…}}» — так, как игра покажет после format()."""
+    from russificator.engines.renpy.plugin import MISSED_FILE, RenPyPlugin
+    game = tmp_path / "game"
+    (game / "data").mkdir(parents=True)
+    (game / "data" / "levels.json").write_text(json.dumps({"0": {
+        "scene": "bg teachers room day", "name": "Commissioner",
+        "actions": [{"say": "Some cards require {{color=[colors.note]}}Energy{{/color}} to be played."},
+                    {"say": "{name} is thinking..."}, {"say": "{b}Everyone{/b} gains 1 consensus."}]}}),
+        encoding="utf-8")
+    (game / "fonts").mkdir()
+    (game / "fonts" / "selection.json").write_text(json.dumps({"paths": ["M768 512c0-70.699-28.715-134.741 s-110"]}))
+    texts = [t.text for t in RenPyPlugin._json_texts(game, [])]
+    assert texts == ["Commissioner", "Some cards require {color=[colors.note]}Energy{/color} to be played.",
+                     "{b}Everyone{/b} gains 1 consensus."]
+    # журнал пропусков в папке сохранений Ren'Py на Linux/Steam Deck (~/.renpy/<игра>/)
+    monkeypatch.delenv("APPDATA", raising=False)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path / "home"))
+    log = tmp_path / "home" / ".renpy" / "game-123" / MISSED_FILE
+    log.parent.mkdir(parents=True)
+    log.write_text(json.dumps({"gamedir": str(game), "strings": []}), encoding="utf-8")
+    assert log in RenPyPlugin._missed_files(game)
+
+
+def test_renpy_code_strings_with_substitutions_and_fstrings():
+    """Строка из кода, начинающаяся с подстановки или тега, — текст («[player_name]! How was…»); имена
+    внутри «[gui.insensitive_color]» — не признак идентификатора; f-строка не сдвигает разбор."""
+    from russificator.engines.renpy import rpyc
+    src = '''
+lines = ["[player_name]! How was your first day?", "{icon=icon-menu} Main Menu", "[freeCodeCamp]. That sounds right!"]
+skill = Skill(label_disabled="{color=[gui.insensitive_color]}Heal [player.heal], Energy [player.skills['heal'].energy]")
+def size_tag(size):
+    return f"{{size=*{size}}}" if not size == 1.0 else ""
+path = "[base]/images/bg.png"
+'''
+    assert rpyc.code_strings(src) == [
+        "[player_name]! How was your first day?", "{icon=icon-menu} Main Menu", "[freeCodeCamp]. That sounds right!",
+        "{color=[gui.insensitive_color]}Heal [player.heal], Energy [player.skills['heal'].energy]"]
+
+
+def test_renpy_code_strings():
+    """Текст, который игра держит в переменных и списках кода, идёт в словарь; имена меток, картинок,
+    стилей, ключи, сравнения, описания функций, куски склейки и сообщения отладки — нет."""
+    from russificator.engines.renpy import rpy_parse, rpyc
+    src = '''
+quest = "Find the key"
+items = [Item("Rusty Sword", "An old blade."), Item(name="Iron Key", icon="key.png")]
+stats = {"title": "Day One", "mood": "happy"}
+names = [
+    "Sword",
+    "Shield",
+]
+def f():
+    """Return the thing for you."""
+    renpy.jump("Start Label")
+    if mood == "Very Happy": pass
+    x = d["Some Key"]
+    print("Debug message here")
+    renpy.show("eileen happy")
+    msg = "You have " + str(n) + " coins"
+    style = "Big Button"
+    raise ValueError("Bad thing happened here")
+    location = 'Old Town'
+    tip = "Press {b}Space{/b} to continue."
+    c = "#ff0000"; p = "images/bg room.png"; i = "bg_room"
+    shader = "uniform float u_x; void main() { gl_FragColor = vec4(1.0); }"
+'''
+    assert rpyc.code_strings(src) == ["Find the key", "Rusty Sword", "An old blade.", "Iron Key", "Day One",
+                                      "Sword", "Shield", "Old Town", "Press {b}Space{/b} to continue."]
+    assert rpyc.code_strings('"Hello there"') == ["Hello there"]      # default x = "Hello there"
+
+    game = '$ quest = "Find the key"\ndefault place = "Old Town"\nlabel start:\n    "Find the key"\n    "Hi."\n'
+    found, _ = rpy_parse.extract_texts(game, "script.rpy")
+    assert ("code", "Find the key") in [(f.kind, f.text) for f in found]
+    from russificator.engines.renpy.plugin import RenPyPlugin
+    entries = RenPyPlugin()._entries(found, {})
+    assert sorted(e.source for e in entries) == ["Find the key", "Hi.", "Old Town"]   # повтор из кода не нужен
+    assert [e.notes.get("from_code") for e in entries if e.source == "Old Town"] == [True]
+
+
+def test_renpy_hook_translates_substituted_values(tmp_path):
+    """«You got [item]!»: значение переменной переводится тем же словарём (подстановка получает !t);
+    формат чисел ([money:.2f]) и !r не трогаются."""
+    calls = []
+
+    class Subs:
+        @staticmethod
+        def parse(s):
+            yield "You got ", "item", None, None
+            yield " for ", "money", None, ".2f"
+            yield " ", "dbg", "r", None
+            yield "!", None, None, None
+
+        @staticmethod
+        def convert(value, conv, scope):
+            calls.append(conv)
+            return value
+
+    ns, cfg, _, _ = _run_hook(tmp_path, {"Sword": "Меч"}, subs=Subs)
+    assert [(e, c, f) for _, e, c, f in Subs.parse("…")] == [
+        ("item", "t", None), ("money", None, ".2f"), ("dbg", "r", None), (None, None, None)]
+    cfg.underlay[0]["alt_K_t"].__globals__["_ru_on"][0] = False
+    assert [c for _, _, c, _ in Subs.parse("…")] == [None, None, "r", None]
+
+    class Old:                                   # Ren'Py 7 – 8.1: подстановку делает Formatter
+        class Formatter:
+            def convert_field(self, value, conversion):
+                return value
+
+    ns, cfg, _, _ = _run_hook(tmp_path, {"Sword": "Меч"}, subs=Old)
+    f = Old.Formatter()
+    assert f.convert_field("Sword", None) == "Меч" and f.convert_field(5, None) == 5
+    assert f.convert_field("Sword", "r") == "Sword" and f.convert_field("Axe", None) == "Axe"
+    assert "Axe" in ns["_ru_missed"]
+
+
+def test_renpy_hook_leaves_tag_values_alone(tmp_path):
+    """Assembly City: «[name]: {color=[color]}[current]» — подстановка в теге получала !t, значение
+    «#ffffff» шло в журнал, второй прогон переводил его в «#фффффф», и Ren'Py падал на теге цвета.
+    Значение тега — не текст: без !t, мимо журнала; остальные подстановки строки переводятся как раньше."""
+    class Subs:
+        @staticmethod
+        def parse(s):
+            yield "", "name", None, None
+            yield ": {color=", "color", None, None
+            yield "}", "current", None, None
+            yield " {{not a tag ", "who", None, None
+            yield " {a=", "url", None, None
+            yield "}x{/a}", None, None, None
+
+        @staticmethod
+        def convert(value, conv, scope):
+            return value
+
+    _run_hook(tmp_path, {}, subs=Subs)
+    assert [c for _, _, c, _ in Subs.parse("…")] == ["t", None, "t", "t", None, None]
+
+    class Old:                                   # Ren'Py 7 – 8.1: места в строке не видно — отсекаем цвет
+        class Formatter:
+            def convert_field(self, value, conversion):
+                return value
+
+    ns, _, _, _ = _run_hook(tmp_path, {"#ffffff": "#фффффф", "Sword": "Меч"}, subs=Old)
+    f = Old.Formatter()
+    assert f.convert_field("#ffffff", None) == "#ffffff" and f.convert_field("#dc143c", None) == "#dc143c"
+    assert f.convert_field("Sword", None) == "Меч"
+    ns["_ru_miss"]("#fff")
+    assert not any(s.startswith("#") for s in ns["_ru_missed"])
+
+
+def _run_hook(tmp_path, table, translations=None, subs=None):
     """Выполнить хук Ren'Py на подставных объектах движка. Возвращает (пространство имён, Cfg, класс
     переводчика строк, класс Text)."""
     from russificator.engines.renpy.plugin import hook_script
@@ -206,6 +469,8 @@ def _run_hook(tmp_path, table, translations=None):
     ns = {"config": Cfg, "renpy": RenPy, "Text": Text, "Translator": StringTranslator,
           "list": RevertableList, "dict": RevertableDict, "set": RevertableSet}
     RenPy.Render = Render
+    if subs is not None:
+        RenPy.substitutions = subs
     exec(code, ns)
     return ns, Cfg, StringTranslator, Text
 
@@ -460,7 +725,8 @@ def ace_game(tmp_path):
     ]})
     events = M.RubyHash({1: M.RubyObject("RPG::Event", {"@id": 1, "@name": s("EV001"), "@pages": [page]}),
                          2: M.RubyObject("RPG::Event", {"@id": 2, "@name": s("EV001"), "@pages": [page]})})
-    mp = M.RubyObject("RPG::Map", {"@events": events, "@data": M.RubyUserDef("Table", b"\0" * 20)})
+    mp = M.RubyObject("RPG::Map", {"@events": events, "@data": M.RubyUserDef("Table", b"\0" * 20),
+                                   "@display_name": s("Tinytown Village")})
     items = [None, M.RubyObject("RPG::Item", {"@id": 1, "@name": s("Potion"), "@description": s("Heals 50 HP.")})]
     root = tmp_path / "AceGame"
     root.mkdir()
@@ -485,7 +751,7 @@ def test_vxace_from_archive_end_to_end(ace_game):
     msgs = [e for e in res.entries if e.kind == TextKind.DIALOGUE]
     assert len(msgs) == 2 and len({e.target_key for e in msgs}) == 2    # одноимённые события не слиплись
     assert msgs[0].source == "Welcome to our village, traveler! \\C[2]Rest\\C[0] here."
-    assert {e.source for e in res.entries} >= {"Yes", "No", "Potion", "Heals 50 HP."}
+    assert {e.source for e in res.entries} >= {"Yes", "No", "Potion", "Heals 50 HP.", "Tinytown Village"}
 
     _translate_all(proj, lambda s: "Добро пожаловать в нашу деревню, путник! \\C[2]Отдохни\\C[0] здесь."
                    if s.startswith("Welcome") else "RU " + s)
@@ -498,6 +764,7 @@ def test_vxace_from_archive_end_to_end(ace_game):
     assert " ".join(lines) == "Добро пожаловать в нашу деревню, путник! \\C[2]Отдохни\\C[0] здесь."
     assert all(len(ln) <= 42 for ln in lines) and len(lines) >= 2  # перенос по ширине окна (с лицом)
     assert cmds[-2].ivars["@code"] == 102 and cmds[-2].ivars["@parameters"][0] == ["RU Yes", "RU No"]
+    assert mp.ivars["@display_name"] == "RU Tinytown Village"   # название карты при входе на неё
     raw = (ace_game / "Data/Map001.rvdata2").read_bytes()
     assert "Добро".encode() in raw and b":\x06ET" in raw          # строки записаны как UTF-8 (E: true)
 
@@ -610,6 +877,116 @@ def test_rpgmaker_runtime_plugin_js():
     script = Path(__file__).parent / "js" / "rpgmaker_plugin_test.js"
     res = subprocess.run([node, str(script)], capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert res.returncode == 0 and "OK" in res.stdout, res.stderr
+
+
+def _node():
+    import shutil
+    return shutil.which("node") or next((p for p in (r"C:\Program Files\nodejs\node.exe",) if Path(p).is_file()), None)
+
+
+@pytest.mark.parametrize("engine", ["MZ", "MV"])
+def test_rpgmaker_display_dictionary_js(engine):
+    """Словарь показа в игре: точные пары, шаблоны со вставками, журнал пропусков (node)."""
+    import subprocess
+    node = _node()
+    if not node:
+        pytest.skip("node не установлен")
+    root = Path(__file__).parent
+    plugin_js = root.parent / "russificator" / "resources" / "rpgmaker" / "Russificator.js"
+    res = subprocess.run([node, str(root / "js" / "rpgmaker_dict_test.js"), engine, str(plugin_js)],
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert res.returncode == 0 and "all ok" in res.stdout, res.stdout + res.stderr
+
+
+def test_rpgmaker_plugin_text_typed_keys():
+    """Плагины VisuStella: тип в имени параметра, коды оформления перед текстом, слова «return»/«let» в речи."""
+    from russificator.engines.rpgmaker import plugin_text as pt
+    assert pt.is_text("text:json", "Return to the office; let me think about it.")
+    assert pt.is_text("Text:str", r"\OutlineWidth[0]\FontChange<Komika>\FS[14]Welcome back, traveler")
+    assert not pt.is_text("Text:func", "return 'Hello world';")
+    assert not pt.is_text("TextCount:num", "12")
+    assert not pt.is_text("text:json", r"\FS[14]\V[12]")
+    assert not pt.is_text("HelpText", "let value = $gameVariables.value(3);")
+    assert not pt.is_text("Message", "this.refresh();")
+    # заметка MZ — строка JSON внутри строки; путь ведёт внутрь, запись собирает её обратно
+    args = {"text:json": json.dumps("First line\nSecond line"), "id:num": "4"}
+    found = list(pt.texts(args, []))
+    assert found == [(["text:json", "{json}"], "First line\nSecond line")]
+    pt.set_at(args, found[0][0], "Первая\nВторая")
+    assert json.loads(args["text:json"]) == "Первая\nВторая" and args["id:num"] == "4"
+
+
+def test_markup_long_plugin_codes():
+    from russificator.translation import markup
+    src = r"\OutlineHexColor<#f4e9cd>\FontChange<Komika>Hello \C[2]world"
+    assert markup.same_markup(src, r"\OutlineHexColor<#f4e9cd>\FontChange<Komika>Привет, \C[2]мир")
+    assert not markup.same_markup(src, r"\FontChange<Komika>Привет, \C[2]мир")
+    # литеральный перевод строки и слово с тегом — не код
+    assert markup.same_markup(r"Line\nSomething<b>bold</b>", r"Строка\nНечто<b>жирное</b>")
+
+
+@pytest.fixture
+def mz_plugin_game(tmp_path):
+    root = tmp_path / "MZGame"
+    (root / "data").mkdir(parents=True)
+    (root / "js" / "plugins").mkdir(parents=True)
+    (root / "js" / "rmmz_core.js").write_text("//", encoding="utf-8")
+    (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+    (root / "data" / "System.json").write_text(json.dumps({"gameTitle": "G", "terms": {
+        "basic": ["Level"], "commands": ["Fight"], "params": ["Max HP"], "messages": {}}}), encoding="utf-8")
+    (root / "data" / "Items.json").write_text(json.dumps([None, {"id": 1, "name": "Potion", "description": "Heals.",
+                                                                 "note": ""}]), encoding="utf-8")
+    (root / "data" / "MapInfos.json").write_text(json.dumps([None, {"id": 1, "name": "Old Harbor"}]), encoding="utf-8")
+    plugins = [{"name": "QuestLog", "status": True, "description": "", "parameters": {"mode": "list"}}]
+    (root / "js" / "plugins.js").write_text("var $plugins =\n" + json.dumps(plugins) + ";\n", encoding="utf-8")
+    (root / "js" / "plugins" / "QuestLog.js").write_text(
+        "(function(){\n"
+        "  var title = 'Quest Journal';\n"
+        "  Window_Quest.prototype.refresh = function() {\n"
+        "    this.drawText('Reward: %1 gold'.format(this._gold), 0, 0, 200);\n"
+        "    this.drawText(\"No active quests\", 0, 36, 200);\n"
+        "    var file = 'img/pictures/quest_bg';\n"
+        "    if (this._mode === 'completed') { this.contents.fontFace = 'GameFont'; }\n"
+        "  };\n"
+        "})();\n", encoding="utf-8")
+    return root
+
+
+def test_mz_display_dictionary_and_journal(mz_plugin_game):
+    """Надписи из кода плагинов — в словарь показа (файлы плагинов не переписываются); замеченное
+    игрой — в проект при откате, а из архива для друга — через seed."""
+    from russificator.engines.rpgmaker import display
+    from russificator.engines.rpgmaker.plugin import RPGMakerPlugin
+    game = mz_plugin_game
+    plugin = RPGMakerPlugin()
+    assert plugin.detect(game).confidence >= 0.9 and plugin.version == "mz"
+    proj = _project(game, "rpgmaker")
+    res = plugin.extract(game, proj)
+    shown = {e.source for e in res.entries if (e.notes or {}).get("display_only")}
+    assert {"Quest Journal", "Reward: %1 gold", "No active quests", "Old Harbor"} <= shown
+    assert not shown & {"img/pictures/quest_bg", "completed", "GameFont", "list"}
+    code_before = (game / "js/plugins/QuestLog.js").read_bytes()
+    _translate_all(proj, lambda s: "Награда: %1 зол." if s.startswith("Reward") else "RU " + s)
+    plugin.inject(game, proj)
+    assert (game / "js/plugins/QuestLog.js").read_bytes() == code_before
+    data = json.loads((game / "js/plugins" / display.DICT_FILE).read_text(encoding="utf-8"))
+    assert data["d"]["Quest Journal"] == "RU Quest Journal" and data["d"]["Potion"] == "RU Potion"
+    assert ["Reward: %1 gold", "Награда: %1 зол."] in data["t"]
+    missed = game / "js/plugins" / display.MISSED_FILE
+    assert json.loads(missed.read_text(encoding="utf-8"))["strings"] == []
+
+    missed.write_text(json.dumps({"version": 1, "strings": ["The bridge is out", "C:\\dir"]}), encoding="utf-8")
+    assert plugin.harvest_live(game, proj.work_dir) == 2
+    restore_backups(game)
+    assert not missed.exists() and not (game / "js/plugins" / display.DICT_FILE).exists()
+    again = plugin.extract(game, proj)
+    live = {e.source for e in again.entries if e.scene == "live"}
+    assert live == {"The bridge is out"}
+
+    other = game.parent / "friend-work"
+    plugin.seed_live(other, [{"k": "dict|0123", "s": "Seen only in game", "t": "Только в игре"},
+                             {"k": "Items|1|name", "s": "Potion", "t": "Зелье"}])
+    assert display.live_texts(game, other) == ["Seen only in game"]
 
 
 def test_mv_runtime_plugin_registered_last(mv_game):
@@ -740,6 +1117,18 @@ def test_vxace_scripts_vocab_and_commands(tmp_path):
     # значения литералов после перевода читаются обратно ровно в перевод
     lit = next(x for x in rgss_scripts.literals(code, "Vocab") if x.value.startswith("RU \"%s"))
     assert lit.value == 'RU "%s emerges!" #1'
+
+
+def test_rgss_scripts_with_windows_line_endings():
+    """Скрипты из редактора RPG Maker — с CRLF: Vocab VX Ace и меню XP («s1 = "New Game"») тоже находятся."""
+    from russificator.engines.rpgmaker import rgss_scripts
+    vocab = 'module Vocab\r\n  ShopBuy         = "Buy"\r\n  Emerge = "%s emerged!" # бой\r\nend\r\n'
+    assert [x.value for x in rgss_scripts.literals(vocab, "Vocab")] == ["Buy", "%s emerged!"]
+    title = 'class Scene_Title\r\n    s1 = "New Game"\r\n    s2 = "Continue"\r\nend\r\n'
+    assert [x.value for x in rgss_scripts.literals(title, "Scene_Title")] == ["New Game", "Continue"]
+    new, n = rgss_scripts.replace(vocab, {x.start: (x.raw, "Купить") for x in rgss_scripts.literals(vocab, "Vocab")
+                                         if x.value == "Buy"})
+    assert n == 1 and 'ShopBuy         = "Купить"\r\n' in new
 
 
 def test_ace_description_fits_help_window():
@@ -900,6 +1289,14 @@ def test_mv_message_keeps_list_breaks():
     from russificator.engines.rpgmaker.mv_mz import join_lines
     assert join_lines(["Hello there, how are", "you today?"]) == "Hello there, how are you today?"
     assert join_lines(["Pick one:", "- Attack", "- Run"]) == "Pick one:\n- Attack\n- Run"
+    # титры бегущей строкой (Life 1): короткие строки со строчной — список, а не абзац
+    credits = ["credits to:", "games for idiots", "games for idiots", "sprites:", "games for idiots",
+               "music:", "from youtube", "thanks to:", "nathan tool"]
+    assert join_lines(credits, scroll=True) == "\n".join(credits)
+    # длинная строка, перенесённая по ширине окна, — по-прежнему одна фраза
+    assert join_lines(["This is a long sentence that the author wrapped because",
+                       "the window ended here."], scroll=True) == \
+        "This is a long sentence that the author wrapped because the window ended here."
 
 
 @pytest.mark.parametrize("key,value,text", [

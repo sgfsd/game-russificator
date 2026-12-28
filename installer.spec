@@ -13,6 +13,8 @@ hidden += ["russificator.library", "russificator.branding", "russificator.paths"
 datas = [
     ("russificator/resources/fonts", "russificator/resources/fonts"),
     ("russificator/resources/rpgmaker", "russificator/resources/rpgmaker"),
+    # Re-injection uses the same markup and natural text checks as extraction.
+    ("russificator/resources/words/en-us.txt.gz", "russificator/resources/words"),
     ("russificator/resources/installer/logo48.png", "russificator/resources/installer"),
     ("russificator/resources/installer/logo96.png", "russificator/resources/installer"),
     ("russificator/resources/icon.ico", "russificator/resources"),

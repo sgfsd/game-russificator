@@ -58,7 +58,7 @@ class Translator(ABC):
     def memory_ns(self, source: str) -> str:
         """Раздел памяти переводов для строки ``source``: у строк, которые переводчик стал переводить
         иначе (новые правила), — свой раздел, чтобы старый перевод из памяти не вернулся."""
-        return self.cache_id
+        return self.cache_id if self.source_lang in ("", "en") else f"{self.cache_id}:src={self.source_lang}"
 
     def rules_version(self) -> int:
         """Версия правил перевода: переводы прошлых проектов с меньшей версией переделываются там,
@@ -68,6 +68,10 @@ class Translator(ABC):
     def redo(self, source: str, translation: str, old_version: int) -> bool:
         """Перевод ``translation`` строки ``source``, сделанный по правилам ``old_version``, надо переделать."""
         return False
+
+    def for_batch(self) -> None:
+        """Переводчик нужен для игры целиком (много пачек подряд), а не для живого перевода по строке:
+        можно настроиться на пропускную способность. Пайплайн вызывает это до :meth:`prepare`."""
 
     def prepare(self, status: StatusFn = _noop, cancel: Optional[threading.Event] = None) -> None:
         """Подготовить переводчик к работе (скачать, запустить, проверить)."""

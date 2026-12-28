@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -30,6 +31,12 @@ from russificator.translation.service import TranslationCancelled, TranslationSe
     ("Found {0} coins, %1 exp", ["{0}", "%1"]),
     ("Take 100% damage and 50 % more", []),
     ("[Press E] to talk", []),  # скобки с пробелами — это текст
+    # подстановки-выражения Ren'Py: перевод имён внутри роняет игру (NameError)
+    ("Max moves: [player.moves_max + 1]", ["[player.moves_max + 1]"]),
+    ("Gold: [gold*2] coins, [len(items) - 1] left", ["[gold*2]", "[len(items) - 1]"]),
+    ("[Press + to zoom] [Left - Right]", []),
+    ("It costs [emojis.get(1)] and [name.upper()!t]", ["[emojis.get(1)]", "[name.upper()!t]"]),
+    ("[Press (A) now]", []),
 ])
 def test_markup_tokens(text, expected):
     assert markup.tokens(text) == expected
@@ -87,6 +94,19 @@ def test_translatable_texts(text):
 ])
 def test_not_translatable_texts(text):
     assert not looks_translatable(text, strict=True)
+
+
+@pytest.mark.parametrize("text", ["#ffffff", "#FFFFFF", "#fff", "#ffffffcc", "#cafe", "#dc143c", "0xffffff"])
+def test_hex_colors_are_not_text(text):
+    """«#ffffff» из одних букв a–f проходил как слово (журнал пропусков Ren'Py берёт его мягким
+    режимом): OPUS давал «#фффффф», и тег {color=…} ронял игру."""
+    assert not looks_translatable(text)
+    assert not looks_translatable(text, strict=True)
+
+
+def test_hash_words_stay_text():
+    assert looks_translatable("#1 Fan of the show")
+    assert looks_translatable("Secretary", strict=True)
 
 
 def test_soft_mode_accepts_lowercase_words():
@@ -354,6 +374,64 @@ def test_llm_splits_batch_on_garbage(fake_api):
     assert out == {"a": "RU One", "b": "RU Two"}  # батч поделён пополам и переведён
 
 
+def test_llm_reasoning_model_gets_room_to_think(fake_api):
+    """«Думающая» модель на своём ПК (Qwen в LM Studio): рассуждение съедало лимит ответа, и каждая строка
+    уходила в «ответ обрезан по длине». Теперь тот же запрос повторяется с запасом, а дальше запас
+    даётся сразу."""
+    from russificator.translation.cloud import CloudTranslator
+    cut = {"choices": [{"message": {"content": "", "reasoning_content": "Let me think about the tone…"},
+                        "finish_reason": "length"}]}
+    _FakeOpenAI.script = [(200, cut)]
+    tr = CloudTranslator("lmstudio", "", base_url=fake_api, model="qwen")
+    assert tr.client.local
+    assert tr.translate([Entry(id="a", source="Hello")], {}) == {"a": "RU Hello"}
+    first, second = _FakeOpenAI.seen[0]["max_tokens"], _FakeOpenAI.seen[1]["max_tokens"]
+    assert second > first + 4000 and tr.client.reasoning
+    tr.translate([Entry(id="b", source="Bye")], {})
+    assert _FakeOpenAI.seen[2]["max_tokens"] > first + 4000      # следующий батч — сразу с запасом
+
+
+def test_llm_think_tag_is_not_the_answer(fake_api):
+    from russificator.translation.cloud import CloudTranslator
+    _FakeOpenAI.script = [(200, {"choices": [{"message": {"content": '<think>hmm</think>{"1": "Привет"}'},
+                                              "finish_reason": "stop"}]})]
+    tr = CloudTranslator("lmstudio", "", base_url=fake_api, model="qwen")
+    assert tr.translate([Entry(id="a", source="Hello")], {}) == {"a": "Привет"}
+    assert tr.client.reasoning
+
+
+def test_llm_keeps_lines_written_before_a_loop(fake_api):
+    """Модель зациклилась на одной строке и упёрлась в лимит: строки, дописанные до обрыва, не
+    переводятся заново, а батч не делится пополам до одной строки."""
+    from russificator.translation.cloud import CloudTranslator
+    looped = {"choices": [{"message": {"content": '{"1": "Кэй: Х-хорошо.", "2": "Ичика: ХААААААААААААААА'},
+                           "finish_reason": "length"}]}
+    _FakeOpenAI.script = [(200, looped)]
+    tr = CloudTranslator("lmstudio", "", base_url=fake_api, model="qwen")
+    out = tr.translate([Entry(id="a", source="Kei: O-okay."), Entry(id="b", source="Ichika: Hey!")], {})
+    assert out == {"a": "Кэй: Х-хорошо.", "b": "RU Ichika: Hey!"}
+    assert len(_FakeOpenAI.seen) == 2
+    assert [it["text"] for it in json.loads(_FakeOpenAI.seen[1]["messages"][1]["content"])["items"]] == \
+        ["Ichika: Hey!"]
+
+
+def test_long_letter_runs_are_squeezed_for_the_translator(fake_api):
+    """«HAAAAAAAAAAAAAHHH!!!» зацикливал модель («не перевелось: переводчик не ответил»): переводчик получает
+    «HAAAHHH!!!», а в переводе серии возвращаются к длине оригинала."""
+    from russificator.translation import runs
+    from russificator.translation.cloud import CloudTranslator
+    assert runs.squeeze("Ichika： HAAAAAAAAAAAAAHHH!!!") == ("Ichika： HAAAHHH!!!", [13, 3])
+    assert runs.expand("Ичика: ХАААХХХ!!!", [13, 3]) == "Ичика: ХАААААААААААААХХХ!!!"
+    assert runs.squeeze("Hello, <color=#FFFFFF>world</color>") == ("Hello, <color=#FFFFFF>world</color>", [])
+    assert runs.squeeze("<color=#FFFF00>Nooooooo</color>")[0] == "<color=#FFFF00>Nooo</color>"
+    assert runs.expand("Нет", [7]) == "Нет"                      # серий нет — перевод как есть
+    _FakeOpenAI.script = [(200, {"choices": [{"message": {"content": '{"1": "Яко: АААХ!!"}'},
+                                              "finish_reason": "stop"}]})]
+    tr = CloudTranslator("custom", "k", base_url=fake_api, model="m")
+    assert tr.translate([Entry(id="a", source="Yako： AAAAAAAAAAAAAH!!")], {}) == {"a": "Яко: АААААААААААААХ!!"}
+    assert json.loads(_FakeOpenAI.seen[0]["messages"][1]["content"])["items"][0]["text"] == "Yako： AAAH!!"
+
+
 def test_cloud_list_models_recommends(fake_api):
     from russificator.translation.cloud import list_models
     models = list_models("custom", "k", fake_api)
@@ -369,6 +447,111 @@ def test_lmstudio_models_are_not_hidden():
                                  "text-embedding-nomic-embed-text-v1.5"])
     assert set(got) == {"saiga_llama3_8b", "saiga_mistral_7b", "qwen2.5-coder-7b-instruct"}
     assert got[-1] == "qwen2.5-coder-7b-instruct"
+
+
+class _FakeGiga(BaseHTTPRequestHandler):
+    """GigaChat: OAuth (форма, Basic-ключ, RqUID) выдаёт токен на 30 минут, API принимает только его."""
+    tokens: list = []
+    seen: list = []
+    refuse: list = []        # ответы чата «фильтр тем» по очереди
+    expire_next = False
+
+    def _send(self, status, payload):
+        raw = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):  # noqa: N802
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/oauth":
+            import base64
+            from urllib.parse import parse_qs
+            form = parse_qs(raw.decode())
+            ok = self.headers.get("Authorization") == "Basic " + base64.b64encode(b"cid:secret").decode()
+            if not ok or not self.headers.get("RqUID"):
+                return self._send(401, {"code": 6, "message": "credentials doesn't match db data"})
+            if form.get("scope") != ["GIGACHAT_API_PERS"]:
+                return self._send(400, {"code": 7, "message": "scope from db not fully includes consumed scope"})
+            token = f"tok{len(_FakeGiga.tokens)}"
+            _FakeGiga.tokens.append(token)
+            return self._send(200, {"access_token": token, "expires_at": int((time.time() + 1800) * 1000)})
+        body = json.loads(raw)
+        _FakeGiga.seen.append((self.headers.get("Authorization"), body))
+        if self.headers.get("Authorization") != f"Bearer {_FakeGiga.tokens[-1]}" or _FakeGiga.expire_next:
+            _FakeGiga.expire_next = False
+            return self._send(401, {"status": 401, "message": "Unauthorized"})
+        if _FakeGiga.refuse:
+            return self._send(200, {"choices": [{"message": {"role": "assistant", "content": _FakeGiga.refuse.pop(0)},
+                                                 "finish_reason": "blacklist"}]})
+        items = json.loads(body["messages"][1]["content"])["items"]
+        content = json.dumps({it["id"]: "RU " + it["text"] for it in items}, ensure_ascii=False)
+        return self._send(200, {"choices": [{"message": {"role": "assistant", "content": content},
+                                             "finish_reason": "stop"}]})
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def fake_giga(monkeypatch):
+    from russificator.translation import cloud
+    _FakeGiga.tokens, _FakeGiga.seen, _FakeGiga.refuse, _FakeGiga.expire_next = [], [], [], False
+    srv = HTTPServer(("127.0.0.1", 0), _FakeGiga)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    monkeypatch.setattr(cloud.GigaChatClient, "OAUTH_URL", base + "/oauth")
+    monkeypatch.setattr("russificator.translation.llm._backoff", lambda attempt, exc: 0.01)
+    yield base + "/v1"
+    srv.shutdown()
+
+
+def test_gigachat_oauth_token_and_refresh(fake_giga):
+    """GigaChat: ключ авторизации меняется на токен; истёкший раньше срока токен (401) обновляется сам,
+    режима JSON у GigaChat нет, запросы — по одному (у физлиц один поток), «Client ID:Secret» тоже ключ."""
+    from russificator.translation.cloud import CloudTranslator, auth_key
+    import base64
+    key = base64.b64encode(b"cid:secret").decode()
+    assert auth_key("Basic " + key) == key and auth_key(" cid:secret ") == key
+    tr = CloudTranslator("gigachat", "cid:secret", base_url=fake_giga, model="GigaChat-2-Max", parallel=4)
+    assert tr.parallel == 1
+    assert tr.translate([Entry(id="a", source="Hello")], {}) == {"a": "RU Hello"}
+    auth, body = _FakeGiga.seen[0]
+    assert auth == "Bearer tok0" and "response_format" not in body and body["model"] == "GigaChat-2-Max"
+    _FakeGiga.expire_next = True
+    assert tr.translate([Entry(id="b", source="Bye")], {}) == {"b": "RU Bye"}
+    assert _FakeGiga.tokens == ["tok0", "tok1"]
+
+
+def test_gigachat_bad_key_and_topic_filter(fake_giga):
+    """Неверный ключ — понятная фатальная ошибка; заготовка фильтра тем («Что-то в вашем вопросе меня
+    смущает…») — не перевод: батч делится, отказная строка остаётся непереведённой (её возьмёт запасной)."""
+    from russificator.translation.cloud import CloudTranslator
+    tr = CloudTranslator("gigachat", "wrong:key", base_url=fake_giga, model="GigaChat-2")
+    with pytest.raises(TranslatorError) as err:
+        tr.translate([Entry(id="a", source="Hi")], {})
+    assert err.value.fatal and "Ключ авторизации GigaChat" in str(err.value)
+    tr = CloudTranslator("gigachat", "cid:secret", base_url=fake_giga, model="GigaChat-2")
+    _FakeGiga.refuse = ["Что-то в вашем вопросе меня смущает. Может, поговорим на другую тему?"] * 2
+    out = tr.translate([Entry(id="a", source="Kill them all"), Entry(id="b", source="Run")], {})
+    assert out == {"a": "RU Kill them all", "b": "RU Run"} or out == {"b": "RU Run"}
+    assert all("смущает" not in v for v in out.values())
+
+
+def test_russian_root_only_for_sber_hosts():
+    """Корень Минцифры (им подписаны сервера GigaChat) — только для доменов Сбера; файл — тот самый."""
+    import hashlib
+    import ssl
+    from russificator import net
+    der = ssl.PEM_cert_to_DER_cert(net.RU_ROOT_FILE.read_text(encoding="ascii"))
+    assert hashlib.sha256(der).hexdigest() == "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
+    assert net._ctx_for("https://api.giga.chat/v1/models") is not net._CTX
+    assert net._ctx_for("https://ngw.devices.sberbank.ru:9443/api/v2/oauth") is not net._CTX
+    for url in ("https://github.com/x", "https://api.deepseek.com/v1", "https://giga.chat.evil.com/",
+                "https://notsberbank.ru/"):
+        assert net._ctx_for(url) is net._CTX
 
 
 # ============================= живой перевод =============================
@@ -622,7 +805,7 @@ def test_old_line_by_line_translations_are_redone(tmp_path):
     assert got["insert\r\ncoin"] == (EntryStatus.NEW, None)
     assert got["Options\nQuit"][1] == "Настройки\nВыход" and got["Hello"][1] == "Привет"
     assert got["-NEW-"] == (EntryStatus.NEW, None)                  # слово словаря в рамке — из словаря
-    assert new.meta["rules"] == 5
+    assert new.meta["rules"] == machine.MachineTranslator().rules_version()
 
 
 def test_letters_initials_and_alphabet_rows_stay_as_is():
@@ -964,6 +1147,21 @@ def test_machine_rules_v5_redo_old_translations():
     assert not machine._redo_v5("Hello there", "Привет")
 
 
+def test_turn_based_genre_turn_is_a_move():
+    """Пошаговая игра: «End Turn» — «Конец хода», а не «Конец поворота»; повороты дороги не трогаются."""
+    from russificator.translation import terms
+    assert terms.genres(["End Turn", "Each turn you draw cards.", "Hello"] * 3) == ["turns"]
+    assert terms.genres(["Turn left at the old tree.", "Hello"] * 20) == []
+    rules = terms.genre_rules()["turns"]["stems"]
+    assert terms.stem_fix("End Turn", "Конец поворота", rules) == "Конец хода"
+    assert terms.stem_fix("END TURN", "КОНЕЦ ПОВОРОТА", rules) == "КОНЕЦ ХОДА"
+    assert terms.stem_fix("Increase the number of turns by 1", "Увеличить количество оборотов на 1", rules) \
+        == "Увеличить количество ходов на 1"
+    assert terms.stem_fix("Turn left at the tree", "Поверните налево, там поворот", rules) \
+        == "Поверните налево, там поворот"
+    assert terms.stem_fix("A turn-based game", "Поворотная игра", rules) == "Поворотная игра"
+
+
 def test_game_terms_genre_and_leftovers(tmp_path):
     """Словарь терминов игры: карточная игра — deck это колода (падеж сохраняется), термин, оставшийся в
     переводе по-английски, заменяется переводом термина, но не посреди английской фразы и не в разметке."""
@@ -1028,3 +1226,120 @@ def test_translation_report_counts_and_suspicious(tmp_path, monkeypatch):
     assert "`Main Dish` → `Главная Блюда`" in text and "`Su Lianyan`" not in text
     assert "`Open the gate` → `Открой gate`" in text and "`Hello`" in text
     assert stand.build(tmp_path / "nothing") is None
+
+
+def test_machine_keeps_platform_names_inside_phrases():
+    """«Join our Discord!!!» → «Присоединяйтесь к нашему раздору!!!» (Flowers and Deities): название площадки
+    внутри фразы прячется от модели как разметка; такие старые переводы переделываются (правила 6)."""
+    from russificator.translation import machine
+    originals = []
+    assert machine._mask_brands("Join our Discord!!!", originals, "@") == "Join our @0!!!" and originals == ["Discord"]
+    assert machine._mask_brands("Steam rises.", [], "@") == "Steam rises."          # в начале строки — «пар»
+    assert machine._brand_lost("Join our Discord!!!", "Присоединяйтесь к нашему раздору!!!")
+    m = machine.MachineTranslator()
+    assert m.redo("Join our Discord!!!", "Присоединяйтесь к нашему раздору!!!", 5)
+    assert not m.redo("Join our Discord!!!", "Присоединяйтесь к нашему Discord!!!", 5)
+    assert m.memory_ns("Join our Discord!!!").endswith(":brand")
+
+
+# ============================= Hy-MT2 =============================
+
+class _FakeLlama(BaseHTTPRequestHandler):
+    """llama-server с Hy-MT2: ответ по подсказке (последний абзац — текст строки)."""
+    answers: dict = {}
+    prompts: list = []
+
+    def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        prompt = body["messages"][-1]["content"]
+        assert len(body["messages"]) == 1 and body["messages"][0]["role"] == "user"   # без системной подсказки
+        _FakeLlama.prompts.append((prompt, body.get("temperature")))
+        text = prompt.rsplit("\n\n", 1)[-1]
+        out = _FakeLlama.answers.get(text, "ПЕРЕВОД " + text)
+        if callable(out):
+            out = out(prompt, body)
+        raw = json.dumps({"choices": [{"message": {"content": out}, "finish_reason": "stop"}]},
+                         ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def fake_hymt():
+    from russificator.translation import hymt
+    _FakeLlama.answers, _FakeLlama.prompts = {}, []
+    srv = HTTPServer(("127.0.0.1", 0), _FakeLlama)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tr = hymt.HyMTTranslator()
+    tr._url = f"http://127.0.0.1:{srv.server_port}/v1/chat/completions"
+    yield tr
+    srv.shutdown()
+
+
+def test_hymt_markup_ui_caps_and_terms(fake_hymt):
+    """Hy-MT2: подписи интерфейса — из словаря («Продолжайте» вместо «Продолжить»), разметка — маркерами через
+    пробел (иначе слово в теге остаётся английским), КАПС — обычным регистром и обратно, термины игры —
+    родной подсказкой «X translates to Y»."""
+    tr = fake_hymt
+    A = _FakeLlama.answers
+    assert tr.translate([Entry(id="a", source="Continue")], {}) == {"a": "Продолжить"}
+    assert not _FakeLlama.prompts                              # модель не спрашивали
+    A["Your @0 Attack @1 hits apply @2 Chilled @3 ."] = "Ваши @0 атаки @1 накладывают @2 холод @3 ."
+    src = "Your <color=#797ca0>Attack</color> hits apply <color=#a4d1ff>Chilled</color>."
+    assert tr.translate([Entry(id="b", source=src)], {}) == {
+        "b": "Ваши <color=#797ca0>атаки</color> накладывают <color=#a4d1ff>холод</color>."}
+    A["We're not safe!"] = "Мы не в безопасности!"
+    assert tr.translate([Entry(id="c", source="WE'RE NOT SAFE!")], {}) == {"c": "МЫ НЕ В БЕЗОПАСНОСТИ!"}
+    A["Elena went to the Whispering Woods."] = "Елена пошла в Шепчущий лес."
+    tr.translate([Entry(id="d", source="Elena went to the Whispering Woods.")],
+                 {"Whispering Woods": "Шепчущий лес", "Elena": "Елена", "Sword": "Меч"})
+    prompt = _FakeLlama.prompts[-1][0]
+    assert prompt.startswith("Reference the following translations:\n")
+    assert "Whispering Woods translates to Шепчущий лес\n" in prompt and "Sword" not in prompt
+
+
+def test_hymt_rejects_echo_loops_and_lost_markers(fake_hymt):
+    """Пересказ подсказки («Необходимо сохранить … разделителей») и зацикленный ответ — не перевод: повтор с
+    низкой температурой, потом строка не переводится (её возьмёт сервис/запасной). Потерянный маркер —
+    повтор с разметкой как есть."""
+    tr = fake_hymt
+    A = _FakeLlama.answers
+    A["Hello there."] = lambda p, b: ("Необходимо сохранить точное количество разделителей в переводе. Привет."
+                                      if b.get("temperature") != 0.2 else "Привет.")
+    assert tr.translate([Entry(id="a", source="Hello there.")], {}) == {"a": "Привет."}
+    A["Go go go."] = "Вперёд " * 60
+    assert tr.translate([Entry(id="b", source="Go go go.")], {}) == {}
+    A["Press @0 to jump."] = "Нажмите, чтобы прыгнуть."                       # маркер потерян
+    A["Press {0} to jump."] = "Нажмите {0}, чтобы прыгнуть."
+    assert tr.translate([Entry(id="c", source="Press {0} to jump.")], {}) == {"c": "Нажмите {0}, чтобы прыгнуть."}
+
+
+def test_machine_engine_choice_and_language(monkeypatch):
+    """Без выбора: скачанный переводчик (у кого был OPUS-MT — он же, без загрузки гигабайта), на новом ПК —
+    Hy-MT2; игра не на английском — всегда Hy-MT2 (OPUS-MT только с английского)."""
+    from russificator.translation import HYMT, OPUS, hymt, machine, machine_engine
+    monkeypatch.setattr(hymt, "installed", lambda: False)
+    monkeypatch.setattr(machine, "is_installed", lambda: True)
+    assert machine_engine({}) == OPUS and machine_engine({"machine_model": HYMT}) == HYMT
+    assert machine_engine({"machine_model": OPUS}, "ja") == HYMT
+    monkeypatch.setattr(machine, "is_installed", lambda: False)
+    assert machine_engine({}) == HYMT
+    monkeypatch.setattr(hymt, "installed", lambda: True)
+    monkeypatch.setattr(machine, "is_installed", lambda: True)
+    assert machine_engine({}) == HYMT and machine_engine({"machine_model": OPUS}) == OPUS
+
+
+def test_pipeline_switches_opus_to_hymt_for_other_languages():
+    """Японская игра в машинном режиме: раньше — ошибка «только с английского», теперь переводит Hy-MT2."""
+    from russificator.core.pipeline import Pipeline
+    from russificator.translation import hymt, machine
+    p = Pipeline(machine.MachineTranslator())
+    p._translator_for_language("en")
+    assert isinstance(p.translator, machine.MachineTranslator)
+    p._translator_for_language("ja")
+    assert isinstance(p.translator, hymt.HyMTTranslator)

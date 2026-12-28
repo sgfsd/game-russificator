@@ -25,10 +25,15 @@ import json
 import mmap
 import os
 import struct
+import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import BinaryIO, Callable, List, Optional, Tuple
 
+from . import _unityfs
+
 MAGIC = b"RUDELTA1"
+_BUNDLE_MAGIC = b"RUDELTA2"
 
 #: минимальная длина совпадения, ради которой стоит делать «копирование»
 MIN_COPY = 48
@@ -154,18 +159,90 @@ def _find_sync(a, asize: int, b, bsize: int, start: int, shift: int,
     return None, min(j, bsize)
 
 
+class _SparseSync:
+    """Точки через степень двойки ограничивают размер индекса даже у больших файлов.
+
+    В новой версии шаг 17 взаимно прост с интервалом точек: найдём совпадение
+    при любом сдвиге, если неизменённый участок достаточно длинный. Пропуск
+    совпадения влияет лишь на размер патча. Всегда сверяем конечный файл."""
+    def __init__(self, a, size):
+        step = max(1024, 1 << (size // 700000).bit_length())
+        self.table = {}
+        for i in range(0, size - NEEDLE + 1, step):
+            sample = a[i:i + NEEDLE]
+            self.table[sample] = -1 if sample in self.table else i
+
+    def __call__(self, a, asize, b, bsize, start, shift, budget):
+        stop = min(bsize, start + MAX_SCAN)
+        # Небольшие сдвиги внутри таблицы ищем рядом с предыдущим совпадением.
+        for step in (0, 8, 32, 64, 128, 256, 512, 1024, 2048):
+            j = start + step
+            if j + NEEDLE > bsize:
+                break
+            expect = j + shift
+            sample = b[j:j + NEEDLE]
+            if sample.count(sample[:1]) > NEEDLE - 3:
+                continue
+            pos = a.find(sample, max(0, expect - 1024), min(asize, max(0, expect + 8192)))
+            if pos >= 0 and a[pos:pos + 256] == b[j:j + 256]:
+                k = _common_back(a, pos, b, j, min(j - start, pos))
+                return (j - k, pos - k), j - k
+        get = self.table.get
+        for j in range(start, min(stop, bsize - NEEDLE + 1), 17):
+            pos = get(b[j:j + NEEDLE], -1)
+            if pos >= 0 and a[pos:pos + 128] == b[j:j + 128]:
+                k = _common_back(a, pos, b, j, min(j - start, pos))
+                return (j - k, pos - k), j - k
+        return None, stop
+
+
+_ZERO = bytes(64 << 10)
+
+
+def _insert(chunk: bytes, lit: BinaryIO, ops: List[Tuple[int, int, int]], zero: int) -> int:
+    """Пустые области выросшего атласа можно скопировать из исходного файла."""
+    start = saved = 0
+    while zero >= 0:
+        pos = chunk.find(_ZERO, start)
+        if pos < 0:
+            break
+        if pos > start:
+            ops.append((1, lit.tell(), pos - start))
+            lit.write(chunk[start:pos])
+        ops.append((0, zero, len(_ZERO)))
+        saved += len(_ZERO)
+        start = pos + len(_ZERO)
+    if start < len(chunk):
+        ops.append((1, lit.tell(), len(chunk) - start))
+        lit.write(chunk[start:])
+    return saved
+
+
 def make_patch(orig: Path, new: Path, out: Path, max_literal_ratio: float = 0.6) -> Optional[dict]:
     """Построить патч new относительно orig в файл out.
 
     Возвращает сведения о патче (размеры, SHA-1) или None, если файлы почти
     не похожи и патч не имеет смысла (доля новых байтов больше max_literal_ratio).
     """
-    A, B = _Buf(Path(orig)), _Buf(Path(new))
+    orig, new, out = Path(orig), Path(new), Path(out)
+    if _unityfs.candidate(orig, new):
+        try:
+            with _unityfs.expanded(orig) as source:
+                return _make_patch(orig, source, new, out, min(0.25, max_literal_ratio))
+        except _unityfs.UnsupportedBundle:
+            pass
+    return _make_patch(orig, orig, new, out, max_literal_ratio)
+
+
+def _make_patch(orig: Path, source: Path, new: Path, out: Path, max_literal_ratio: float) -> Optional[dict]:
+    A, B = _Buf(source), _Buf(new)
     try:
         ops: List[Tuple[int, int, int]] = []     # (0, off_a, len) — копия; (1, off_lit, len) — новые байты
         tmp = Path(str(out) + ".lit")
         literal = copied = 0
         budget = [max(4096, B.size // 256)]      # число поисков синхронизации (защита от худшего случая)
+        search = _SparseSync(A.data, A.size) if source != orig else _find_sync
+        zero = A.data.find(_ZERO) if source != orig else -1
         hopeless = False
         with open(tmp, "wb") as lit:
             i, shift = 0, 0
@@ -182,38 +259,39 @@ def make_patch(orig: Path, new: Path, out: Path, max_literal_ratio: float = 0.6)
                 if i > (16 << 20) and copied < i // 10:
                     hopeless = True         # файлы почти не похожи (например, пережатый бандл)
                     break
-                sync, end = _find_sync(A.data, A.size, B.data, B.size, i + 1, shift, budget)
+                sync, end = search(A.data, A.size, B.data, B.size, i + 1, shift, budget)
                 chunk = B.data[i:end]
-                ops.append((1, lit.tell(), len(chunk)))
-                lit.write(chunk)
-                literal += len(chunk)
+                saved = _insert(chunk, lit, ops, zero)
+                copied += saved
+                literal += len(chunk) - saved
                 if literal > max(1 << 20, B.size * max_literal_ratio):
                     break
                 i = end
                 if sync is not None:
                     shift = sync[1] - sync[0]
         if hopeless or literal > max(1 << 20, B.size * max_literal_ratio):
-            tmp.unlink(missing_ok=True)
             return None
         info = {
-            "orig_size": A.size, "orig_sha1": sha1_file(Path(orig)),
+            "orig_size": orig.stat().st_size, "orig_sha1": sha1_file(orig),
             "new_size": B.size, "new_sha1": sha1_file(Path(new)),
             "literal": literal, "ops": len(ops),
         }
+        if source != orig:
+            info.update(basis=_unityfs.BASIS, basis_size=A.size)
         header = dict(info, ops=_pack_ops(_merge(ops)))
         raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
         with open(out, "wb") as fh, open(tmp, "rb") as lit:
-            fh.write(MAGIC)
+            fh.write(_BUNDLE_MAGIC if source != orig else MAGIC)
             fh.write(struct.pack("<I", len(raw)))
             fh.write(raw)
             for block in iter(lambda: lit.read(4 << 20), b""):
                 fh.write(block)
-        tmp.unlink(missing_ok=True)
         info["patch_size"] = out.stat().st_size
         return info
     finally:
         A.close()
         B.close()
+        tmp.unlink(missing_ok=True)
 
 
 def _merge(ops: List[Tuple[int, int, int]]) -> List[Tuple[int, int, int]]:
@@ -239,10 +317,22 @@ def read_header(patch: Path) -> dict:
 
 
 def _read_header(fh: BinaryIO) -> Tuple[dict, int]:
-    if fh.read(len(MAGIC)) != MAGIC:
-        raise PatchError("файл патча повреждён")
-    (n,) = struct.unpack("<I", fh.read(4))
-    header = json.loads(fh.read(n).decode("utf-8"))
+    magic = fh.read(len(MAGIC))
+    try:
+        (n,) = struct.unpack("<I", fh.read(4))
+        if magic not in (MAGIC, _BUNDLE_MAGIC) or n > 64 << 20:
+            raise ValueError
+        header = json.loads(fh.read(n).decode("utf-8"))
+        if not isinstance(header, dict) or header.get("basis") != (
+                _unityfs.BASIS if magic == _BUNDLE_MAGIC else None):
+            raise ValueError
+        if any(type(header[k]) is not int or header[k] < 0 for k in ("orig_size", "new_size")):
+            raise ValueError
+        if not isinstance(header["ops"], list) or not all(
+                isinstance(header[k], str) for k in ("orig_sha1", "new_sha1")):
+            raise ValueError
+    except (ValueError, struct.error, KeyError, RecursionError) as exc:
+        raise PatchError("файл патча повреждён") from exc
     return header, len(MAGIC) + 4 + n
 
 
@@ -256,26 +346,46 @@ def apply_patch(orig: Path, patch: Path, out: Path, progress: Optional[ProgressF
             raise PatchError("файл игры другой версии (размер не совпадает)")
         if check_orig and sha1_file(orig, (lambda f: progress(f * 0.4)) if progress else None) != header["orig_sha1"]:
             raise PatchError("файл игры другой версии (содержимое не совпадает)")
-        total = max(1, header["new_size"])
-        written = 0
-        h = hashlib.sha1()
-        tmp = Path(str(out) + ".rutmp")
-        with open(orig, "rb") as src, open(tmp, "wb") as dst:
-            for kind, off, length in header["ops"]:
-                fh = src if kind == 0 else pf
-                fh.seek(off if kind == 0 else base + off)
-                left = length
-                while left > 0:
-                    block = fh.read(min(left, 4 << 20))
-                    if not block:
-                        raise PatchError("файл патча повреждён (обрыв данных)")
-                    dst.write(block)
-                    h.update(block)
-                    left -= len(block)
-                    written += len(block)
-                    if progress is not None:
-                        progress(0.4 + 0.6 * written / total)
-        if written != header["new_size"] or h.hexdigest() != header["new_sha1"]:
-            tmp.unlink(missing_ok=True)
-            raise PatchError("после применения патча файл не совпал с ожидаемым")
-        os.replace(tmp, out)
+        if header.get("basis") and not check_orig and sha1_file(orig) != header["orig_sha1"]:
+            raise PatchError("оригинал для распаковки не совпадает")
+        basis = _unityfs.expanded(orig) if header.get("basis") else nullcontext(orig)
+        try:
+            with tempfile.TemporaryDirectory(dir=out.parent, prefix=".russificator-") as work:
+                tmp = Path(work) / "result"
+                with basis as source, source.open("rb") as src, tmp.open("xb") as dst:
+                    _apply(header, src, pf, base, dst, progress)
+                os.replace(tmp, out)
+        except _unityfs.UnsupportedBundle as exc:
+            raise PatchError("не удалось распаковать исходный UnityFS") from exc
+
+
+def _apply(header: dict, src: BinaryIO, pf: BinaryIO, base: int, dst: BinaryIO,
+           progress: Optional[ProgressFn]) -> None:
+    size = os.fstat(src.fileno()).st_size
+    literals = os.fstat(pf.fileno()).st_size - base
+    if header.get("basis") and size != header.get("basis_size"):
+        raise PatchError("размер распакованного оригинала не совпадает")
+    total = header["new_size"]
+    written = 0
+    h = hashlib.sha1()
+    for op in header["ops"]:
+        if not isinstance(op, list) or len(op) != 3 or any(type(v) is not int or v < 0 for v in op):
+            raise PatchError("повреждённая операция патча")
+        kind, off, length = op
+        if kind not in (0, 1) or off + length > (size if kind == 0 else literals) or written + length > total:
+            raise PatchError("операция патча выходит за границы файла")
+        fh = src if kind == 0 else pf
+        fh.seek(off if kind == 0 else base + off)
+        left = length
+        while left > 0:
+            block = fh.read(min(left, 4 << 20))
+            if not block:
+                raise PatchError("файл патча повреждён (обрыв данных)")
+            dst.write(block)
+            h.update(block)
+            left -= len(block)
+            written += len(block)
+            if progress is not None:
+                progress(0.4 + 0.6 * written / total)
+    if written != total or h.hexdigest() != header["new_sha1"]:
+        raise PatchError("после применения патча файл не совпал с ожидаемым")

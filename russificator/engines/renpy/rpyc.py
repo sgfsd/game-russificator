@@ -102,7 +102,7 @@ class _SafeUnpickler(pickle.Unpickler):
         return cls
 
 
-def load_rpyc(data: bytes):
+def load_rpyc(data: bytes, *, transformed_only: bool = False):
     """Вернуть список операторов верхнего уровня (или None, если файл не разобран)."""
     raw = None
     if data.startswith(RPYC2_HEADER):
@@ -114,12 +114,12 @@ def load_rpyc(data: bytes):
                 break
             slots[slot] = (start, length)
             pos += 12
-        for slot in (1, 2):
+        for slot in ((2,) if transformed_only else (1, 2)):
             if slot in slots:
                 start, length = slots[slot]
                 raw = zlib.decompress(data[start:start + length])
                 break
-    else:
+    elif not transformed_only:
         raw = zlib.decompress(data)
     if raw is None:
         return None
@@ -167,6 +167,7 @@ class FoundText:
     who: Optional[str]   # переменная персонажа (для реплик)
     file: str
     line: int
+    identity: Optional[str] = None
 
 
 _CHAR_RE = re.compile(r"""^\s*(?:Character|DynamicCharacter|ADVCharacter|NVLCharacter)\s*\(\s*(_\(\s*)?([ru]?(['"])(?:\\.|(?!\3).)*\3)""")
@@ -189,6 +190,88 @@ def display_strings(src: str) -> List[str]:
     return out
 
 
+#: строка Python с любым префиксом: f"…", rb"…". Без префикса f закрывающая кавычка f-строки считалась
+#: открывающей, и в перевод уходил код между строками (« if not size == 1.0 else »). f-строку
+#: literal_eval не читает — она пропускается целиком
+_ANY_STRING_RE = re.compile(r"""(?<![\w\\])(?:[rRuUbBfF]{1,2}(?=['"]))?(?:\"\"\"(?:\\.|[^\\])*?\"\"\"|'''(?:\\.|[^\\])*?'''|"""
+                            r"""(['"])(?:\\.|(?!\1)[^\\\n])*\1)""")
+#: вызовы, чья строка — имя метки, картинки, звука, экрана, переменной, а не текст
+_NAME_CALL_RE = re.compile(r"""(?<!\w)(?:jump|call|call_in_new_context|invoke_in_new_context|show|hide|scene|"""
+                           r"""play|queue|stop|image|Jump|Call|Show|Hide|ShowMenu|ShowTransient|"""
+                           r"""ToggleScreen|Play|Queue|Stop|SetVariable|SetField|SetDict|SetScreenVariable|"""
+                           r"""SetLocalVariable|ToggleVariable|ToggleField|ToggleScreenVariable|getattr|setattr|"""
+                           r"""hasattr|Image|Movie|Transform|Frame|Solid|Fade|Dissolve|ImageDissolve|open|file|"""
+                           r"""loadable|has_label|has_screen|get_screen|show_screen|hide_screen|call_screen|"""
+                           r"""register_channel|set_volume|with_statement|pause|transition|Style|Preference|"""
+                           r"""GetTooltip|Function|Start|Language|FileAction|FileLoad|FileSave|im\.\w+|"""
+                           r"""achievement\.\w+|open_file|variant|version_tuple|get|pop|setdefault|has_key|"""
+                           r"""startswith|endswith|split|join|replace|strip|find|index|count|encode|decode|"""
+                           r"""compile|match|search|sub|findall|strftime|isinstance|import_module|__import__|print|"""
+                           r"""raise\s+\w+|\w*Exception|\w*Error|\w*Warning|log\w*|warn\w*|debug|write|"""
+                           r"""register_shader|\w*shader\w*|exec|eval|py_eval|execute|system|environ\.get)"""
+                           r"""\s*\(\s*$""")
+#: свойства, чья строка — имя стиля, шрифта, слоя, файла
+_NAME_KEYWORD_RE = re.compile(r"""(?:^|[^\w.])(?:style\w*|\w*font|layer|tag|id|channel|mixer|\w*transition|with_|at|"""
+                              r"""\w*background|\w*foreground|\w*image|\w*sound|\w*color|\w*outlines|screen|"""
+                              r"""kind|mode|variant|style_prefix|style_group|style_suffix|role|loop|file\w*|"""
+                              r"""path|key\w*|voice_tag|image_tag|prefix|suffix|ctc\w*|callback|predict)\s*=\s*$""")
+_CODE_WORD_RE = re.compile(r"[A-Za-z][A-Za-z']+")
+
+
+def code_strings(src: str) -> List[str]:
+    """Строки-литералы кода игры, похожие на текст для игрока: ``$ quest = "Find the key"``,
+    ``default items = [Item("Rusty Sword", "An old blade.")]``, ``{"title": "Day One"}``.
+
+    Игра выводит их через переменные (``text quest``, ``"[item.name]"``) — в скрипте они не помечены
+    ничем. Попадают только в словарь игры (подмена при показе), логику игры не трогают: строку, которую
+    игра не покажет, словарь просто не встретит. Поэтому отбор широкий, отсекается лишь заведомо
+    служебное: имена меток, картинок, стилей, ключи словарей, сравнения, пути к файлам."""
+    out: List[str] = []
+    for m in _ANY_STRING_RE.finditer(src):
+        before = src[max(0, m.start() - 80):m.start()]
+        after = src[m.end():m.end() + 12].lstrip()
+        tail = before.rstrip()
+        if after.startswith((":", "]")) and (after.startswith(":") or re.search(r"[\w\])]\s*\[\s*$", before)):
+            continue                                    # ключ словаря, индекс: d["key"], {"key": …}
+        if re.match(r"(?:==|!=|in\b|not\s+in\b|\.join\b)", after) or re.search(r"(?:==|!=|\bin|\bis|\bimport|\bfrom)\s*$", tail):
+            continue                                    # сравнение — значение для логики
+        if _NAME_CALL_RE.search(before) or _NAME_KEYWORD_RE.search(before):
+            continue
+        if re.search(r"\n[ \t]*$", before) and not re.match(r"[,)\]}]", after):
+            continue                                    # строка сама по себе — описание функции
+        if re.match(r"[+%]|\.format\b", after) or tail.endswith(("+", "%")):
+            continue                                    # кусок склейки: целиком такой строки на экране нет
+        if re.search(r"(?<![\w.])(?:__?|notify|Notify|Text|Confirm|Tooltip)\s*\(\s*$", before):
+            continue                                    # уже собрано как показываемый текст
+        val = _literal(m.group(0))
+        if val is None:
+            continue
+        s = val.strip()
+        if not (3 <= len(s) <= 2000) or s in out:
+            continue
+        # подстановки «[gui.insensitive_color]», «[player.skills['heal'].energy]» — код внутри текста, а не
+        # признак идентификатора: проверяется строка без них
+        bare = re.sub(r"\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]", "", s)
+        if re.search(r"^[#/.\\]|^\w+\.\w+|^[a-z][a-zA-Z]*[A-Z]|^%", s) \
+                or re.search(r"[\\/]\w+[\\/.]|\.\w{2,5}$|\w_\w|://", bare) or re.fullmatch(r"\{[^}]*\}", s):
+            continue                                    # путь, файл, идентификатор, цвет, адрес
+        if re.search(r"[;{]\s*\n|\w\s*=\s*\w[^\n]*;|^\s*(?:def|class|import|uniform|varying|return)\s", s):
+            continue                                    # код внутри строки: шейдер, вставка Python
+        text = re.sub(r"\{[^}]*\}", " ", bare).strip()     # без тегов и подстановок: «{color=…}Heal …»
+        words = _CODE_WORD_RE.findall(text)
+        if not words:
+            continue
+        if len(words) == 1:
+            # одно слово — только с заглавной («Sword», «Inventory»): строчные слова в коде — это
+            # имена картинок, состояний и каналов («happy», «music»)
+            if not (s[:1].isupper() and len(words[0]) >= 3 and re.fullmatch(r"[A-Za-z'’\-]+[.!?:…]*", s)):
+                continue
+        elif not (s[:1].isupper() or text[:1].isupper() or re.search(r"[.!?…:]$", s) or len(words) >= 4):
+            continue                                    # «idle hover», «fade in» — имена, не фразы
+        out.append(val)
+    return out
+
+
 def _literal(src: str) -> Optional[str]:
     try:
         val = ast.literal_eval(src)
@@ -201,15 +284,21 @@ def extract_texts(stmts, filename: str) -> Tuple[List[FoundText], Dict[str, str]
     """Тексты скрипта и словарь «переменная персонажа -> имя»."""
     found: List[FoundText] = []
     characters: Dict[str, str] = {}
+    named: Dict[str, int] = {}       # имя-строка -> первая строка файла, где оно говорит
+    product_codes = set()
     for node in iter_nodes(stmts):
         cls = _cls(node)
         line = int(getattr(node, "linenumber", 0) or 0)
-        if cls.endswith("ast.Say"):
+        if cls.endswith(("ast.Say", "ast.TranslateSay")) and not getattr(node, "language", None):
             what = getattr(node, "what", None)
             if isinstance(what, str) and what.strip():
                 who = getattr(node, "who", None)
                 who = str(who) if who else None
                 found.append(FoundText(str(what), "dialogue" if who else "narration", who, filename, line))
+                # имя-строка («"Doctor" "…"», без define): Ren'Py переводит его тем же словарём
+                name = _literal(who) if who and who[0] in "\"'" else None
+                if name and name.strip():
+                    named[name] = min(line, named.get(name, line))
         elif cls.endswith("ast.Menu"):
             for item in getattr(node, "items", None) or []:
                 if isinstance(item, (list, tuple)) and item and isinstance(item[0], str) and item[0].strip():
@@ -218,6 +307,16 @@ def extract_texts(stmts, filename: str) -> Tuple[List[FoundText], Dict[str, str]
         elif cls.endswith("ast.Define") or cls.endswith("ast.Default"):
             code = getattr(node, "code", None)
             src = getattr(code, "source", "") or ""
+            var = str(getattr(node, "varname", ""))
+            if getattr(node, "store", "") in ("config", "store.config"):
+                var = "config." + var
+            if var in ("config.name", "config.window_title") and isinstance(src, str):
+                lm = _LITERAL_RE.fullmatch(src)
+                val = _literal(lm.group(1)) if lm else None
+                if val and val.strip():
+                    found.append(FoundText(val, "ui", None, filename, line, identity=var))
+                    product_codes.add(id(code))
+                    continue
             m = _CHAR_RE.match(src)
             if m:
                 name = _literal(m.group(2))
@@ -225,6 +324,8 @@ def extract_texts(stmts, filename: str) -> Tuple[List[FoundText], Dict[str, str]
                     characters[str(getattr(node, "varname", ""))] = name
                     found.append(FoundText(name, "name", None, filename, line))
         elif cls.endswith("ast.PyCode"):
+            if id(node) in product_codes:
+                continue
             src = getattr(node, "source", "") or ""
             if isinstance(src, str):
                 for m in _UNDERSCORE_RE.finditer(src):
@@ -233,12 +334,23 @@ def extract_texts(stmts, filename: str) -> Tuple[List[FoundText], Dict[str, str]
                         found.append(FoundText(val, "ui", None, filename, line))
                 for val in display_strings(src):
                     found.append(FoundText(val, "ui", None, filename, line))
+                for val in code_strings(src):
+                    found.append(FoundText(val, "code", None, filename, line))
         elif cls.endswith(("ast.Show", "ast.Scene")):
             for val in shown_texts(node):
                 found.append(FoundText(val, "narration", None, filename, line))
-        elif ".sl2." in cls or "screenlang" in cls or cls.endswith("ast.ArgumentInfo"):
+        # аргументы use/call: ``use stat("Moves", player.moves)`` — в Ren'Py 7 это ast.ArgumentInfo, с 8.x —
+        # renpy.parameter.ArgumentInfo (без него подписи из аргументов экранов терялись после компиляции .rpyc)
+        elif ".sl2." in cls or "screenlang" in cls or cls.endswith(("ast.ArgumentInfo", "parameter.ArgumentInfo")):
             for val in screen_strings(node):
                 found.append(FoundText(val, "ui", None, filename, line))
+            for k, v in vars(node).items():
+                if k != "next":
+                    for s in _node_strings(v):
+                        if '"' in s or "'" in s:
+                            for val in code_strings(s):
+                                found.append(FoundText(val, "code", None, filename, line))
+    found += [FoundText(name, "name", None, filename, line) for name, line in named.items()]
     found.sort(key=lambda f: f.line)
     return found, characters
 
@@ -315,9 +427,12 @@ def screen_strings(node) -> List[str]:
         for val in display_strings(expr):
             add(val)
 
+    # Known non-text displayables take an event, key or asset name.
+    # Keep explicit translation calls and nested Text/Notify expressions.
+    literal_args = getattr(node, "name", None) not in ("add", "on", "key", "imagebutton", "timer")
     for arg in getattr(node, "positional", None) or []:
         if isinstance(arg, str):
-            scan(arg, True)
+            scan(arg, literal_args)
     for kw in getattr(node, "keyword", None) or []:
         if isinstance(kw, (list, tuple)) and len(kw) == 2 and isinstance(kw[1], str):
             scan(kw[1], kw[0] in _TEXT_KEYWORDS)

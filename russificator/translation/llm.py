@@ -17,21 +17,48 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from dataclasses import replace
+from typing import Any, Dict, List, Optional, Tuple
 
 from .. import net
 from ..core.universal import Entry
+from . import markup, runs
 from .base import StatusFn, Translator, TranslatorError, _noop
 from .lang import display_width
-from .prompt import build_user_message, parse_reply, shorten_prompt, system_prompt
+from .prompt import build_user_message, parse_partial, parse_reply, shorten_prompt, system_prompt
 
 log = logging.getLogger("russificator.llm")
 
 
 class _BadReply(Exception):
     """Ответ не разобрать/обрезан — батч нужно поделить."""
+
+
+class _Empty(_BadReply):
+    """Пустой ответ; ``reasoning`` — модель при этом рассуждала."""
+
+    def __init__(self, reasoning: bool):
+        super().__init__("пустой ответ")
+        self.reasoning = reasoning
+
+
+class _Cut(_BadReply):
+    """Ответ обрезан по лимиту длины: ``visible`` — что модель успела написать после рассуждения
+    (из него берутся уже готовые строки), ``reasoning`` — модель рассуждала перед ответом."""
+
+    def __init__(self, visible: str, reasoning: bool):
+        super().__init__("ответ обрезан по длине")
+        self.visible = visible
+        self.reasoning = reasoning
+
+
+#: сколько токенов добавить на рассуждение модели («думающие» Qwen, DeepSeek-R1 в LM Studio, Ollama):
+#: лимит ответа локальной модели считается по длине строк — рассуждение съедало его целиком, и ответ
+#: обрывался раньше перевода
+REASONING_TOKENS = 6144
 
 
 class ChatClient:
@@ -49,6 +76,8 @@ class ChatClient:
         self.max_retries = max_retries
         self.local = local
         self.json_mode: Optional[bool] = True
+        #: модель рассуждает перед ответом — лимит длины ответа получает запас :data:`REASONING_TOKENS`
+        self.reasoning = False
         self._lock = threading.Lock()
 
     def _headers(self) -> Dict[str, str]:
@@ -70,6 +99,9 @@ class ChatClient:
     def chat(self, system: str, user: str, temperature: float = 0.2,
              max_tokens: Optional[int] = None, want_json: bool = True) -> str:
         attempt = 0
+        grown = 0
+        if max_tokens and self.reasoning:
+            max_tokens += REASONING_TOKENS
         while True:
             payload: Dict[str, Any] = {
                 "model": self.model or "local",
@@ -97,7 +129,32 @@ class ChatClient:
                                           fatal=self.local or exc.status == 0) from None
                 time.sleep(_backoff(attempt, exc))
                 continue
-            return _content(data)
+            try:
+                content, reasoning = _content(data)
+            except _Empty as empty:
+                # «думающая» модель в JSON-режиме (DeepSeek R1, Qwen3 в Ollama): грамматика JSON не даёт ей
+                # ни подумать, ни ответить — тот же запрос без JSON-режима, ответ разбирается из текста
+                if empty.reasoning and want_json and self.json_mode:
+                    log.info("Модель рассуждает и молчит в JSON-режиме — запросы дальше без него")
+                    with self._lock:
+                        self.json_mode = False
+                    self.reasoning = True
+                    continue
+                raise
+            except _Cut as cut:
+                # рассуждение съело лимит: тот же запрос с запасом (дважды), дальше — как обрезанный ответ
+                if cut.reasoning and max_tokens and grown < 2 and not cut.visible.strip():
+                    if not self.reasoning:
+                        log.info("Модель рассуждает перед ответом — лимит ответа увеличен")
+                    self.reasoning = True
+                    max_tokens += REASONING_TOKENS * (grown + 1)
+                    grown += 1
+                    continue
+                raise
+            if reasoning and not self.reasoning:
+                log.info("Модель рассуждает перед ответом — лимит ответа увеличен")
+                self.reasoning = True
+            return content
 
     def _classify(self, exc: net.NetError, attempt: int) -> None:
         s, body = exc.status, (exc.body or str(exc)).lower()
@@ -147,7 +204,13 @@ def _backoff(attempt: int, exc: net.NetError) -> float:
     return min(60.0, base * (2 ** (attempt - 1))) * (0.8 + random.random() * 0.4)
 
 
-def _content(data: Any) -> str:
+#: рассуждение в тексте ответа: закрытое и оборванное лимитом
+_THINK_DONE = re.compile(r"<think>.*?</think>", re.S)
+_THINK_OPEN = re.compile(r"<think>.*\Z", re.S)
+
+
+def _content(data: Any) -> Tuple[str, bool]:
+    """(текст ответа без рассуждения, рассуждала ли модель)."""
     try:
         choice = data["choices"][0]
     except (KeyError, IndexError, TypeError):
@@ -156,11 +219,33 @@ def _content(data: Any) -> str:
     content = msg.get("content")
     if isinstance(content, list):
         content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    content = content if isinstance(content, str) else ""
+    # рассуждение приходит отдельным полем (LM Studio, DeepSeek, OpenRouter) или тегом <think> в тексте
+    thought = msg.get("reasoning_content") or msg.get("reasoning") or ""
+    usage = (data.get("usage") or {}) if isinstance(data, dict) else {}
+    details = usage.get("completion_tokens_details") or {} if isinstance(usage, dict) else {}
+    reasoning = bool(thought) or "<think>" in content or bool(
+        isinstance(details, dict) and details.get("reasoning_tokens"))
+    visible = _THINK_OPEN.sub("", _THINK_DONE.sub("", content))
     if choice.get("finish_reason") == "length":
-        raise _BadReply("ответ обрезан по длине")
-    if not content:
-        raise _BadReply("пустой ответ")
-    return content
+        raise _Cut(visible, reasoning)
+    if choice.get("finish_reason") in ("blacklist", "content_filter"):
+        # фильтр тем провайдера (GigaChat отвечает заготовкой «Что-то в вашем вопросе меня смущает…»):
+        # это не перевод — батч делится, а строка, которую модель так и не взяла, уходит запасному
+        raise _BadReply("модель отказалась отвечать (фильтр тем провайдера)")
+    if not visible.strip() and isinstance(thought, str):
+        # ответ целиком оказался в поле рассуждения (так бывает у Ollama с ограниченным форматом ответа):
+        # последний JSON-объект рассуждения и есть ответ
+        found = _LAST_JSON.findall(thought)
+        if found:
+            visible = found[-1]
+    if not visible.strip():
+        raise _Empty(reasoning)
+    return visible, reasoning
+
+
+#: JSON-объект без вложенных объектов в тексте рассуждения: {"1": "…", "2": "…"}
+_LAST_JSON = re.compile(r"\{\s*\"[^{}]*\}", re.S)
 
 
 class LLMTranslator(Translator):
@@ -198,23 +283,60 @@ class LLMTranslator(Translator):
     def translate(self, entries: List[Entry], glossary: Dict[str, str]) -> Dict[str, str]:
         if not entries:
             return {}
+        # выкрики «HAAAAAAAAAAAH» — со сжатыми сериями букв (иначе модель зацикливается, см. runs);
+        # коды цвета игры «[4текст]» — тегами «<c4>текст</c4>» (скобки модель оставляет английскими)
+        lengths, tagged = {}, set()
+        sent = []
+        for e in entries:
+            src, n = runs.squeeze(e.source)
+            src, as_tags = markup.codes_as_tags(src)
+            if n:
+                lengths[e.id] = n
+            if as_tags:
+                tagged.add(e.id)
+            if src != e.source:
+                e = replace(e, source=src)
+            sent.append(e)
+        out = self._translate(sent, glossary)
+        for k, v in out.items():
+            if k in tagged:
+                v = markup.tags_as_codes(v)
+            if k in lengths:
+                v = runs.expand(v, lengths[k])
+            out[k] = v
+        return out
+
+    def _translate(self, entries: List[Entry], glossary: Dict[str, str]) -> Dict[str, str]:
+        if not entries:
+            return {}
         user, ids = build_user_message(entries, glossary, self.game_title)
         try:
             raw = self.client.chat(system_prompt(self.source_lang), user, max_tokens=self._max_tokens(entries))
             parsed = parse_reply(raw)
         except (_BadReply, ValueError) as exc:
+            # обрезанный ответ (модель зациклилась на одной строке): готовые строки до обрыва — в дело,
+            # заново переводятся только остальные
+            done = {ids[k]: v for k, v in parse_partial(exc.visible).items() if k in ids} \
+                if isinstance(exc, _Cut) else {}
+            rest = [e for e in entries if e.id not in done]
+            if done and not rest:
+                return done
+            if done and rest:
+                log.info("Ответ обрезан: %d строк из %d готовы, остальные — заново", len(done), len(entries))
+                done.update(self._translate(rest, glossary))
+                return done
             if len(entries) == 1:
                 log.warning("Строка %s не переведена: %s", entries[0].id, exc)
                 return {}
             mid = len(entries) // 2
             log.info("Батч из %d строк не разобран (%s) — делим пополам", len(entries), exc)
-            out = self.translate(entries[:mid], glossary)
-            out.update(self.translate(entries[mid:], glossary))
+            out = self._translate(entries[:mid], glossary)
+            out.update(self._translate(entries[mid:], glossary))
             return out
         result = {ids[k]: v for k, v in parsed.items() if k in ids}
         missing = [e for e in entries if e.id not in result]
         if missing and len(missing) < len(entries):
-            result.update(self.translate(missing, glossary))  # модель пропустила часть строк
+            result.update(self._translate(missing, glossary))  # модель пропустила часть строк
         return result
 
     def retry_markup(self, entry: Entry, glossary: Dict[str, str], lost: List[str]) -> Optional[str]:

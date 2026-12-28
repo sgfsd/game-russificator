@@ -1,0 +1,266 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/jetbrains-mono";
+@import "@fontsource-variable/geist";
+
+@custom-variant dark (&:is(.dark *));
+
+/* ============================================================
+   Русификатор игр.
+   Чёрное стекло: угольный фон, панель-обсидиан, линии 1px, текст обычного веса.
+   Картинка — кадр игры из точек в шапке. Один акцент — цвет способа перевода.
+   ============================================================ */
+
+@theme inline {
+  --font-sans: "Geist Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --font-heading: var(--font-sans);
+
+  --text-2xs: 0.75rem;
+  --text-2xs--line-height: 1rem;
+  --text-body: 0.8125rem;
+  --text-body--line-height: 1.25rem;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --color-signal: var(--signal);
+  --color-signal-foreground: var(--signal-foreground);
+  --color-machine: var(--machine);
+  --color-local: var(--local);
+  --color-cloud: var(--cloud);
+  --color-live: var(--live);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-panel: var(--panel);
+  --color-panel-solid: var(--panel-solid);
+  --color-raised: var(--raised);
+  --color-hairline: var(--hairline);
+  --color-dim: var(--dim);
+  --color-iron: var(--iron);
+  --color-carbon: var(--carbon);
+  --color-faint: var(--faint);
+
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-background: var(--background);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+/* одна тёмная тема */
+:root {
+  color-scheme: dark;
+
+  /* нейтральная шкала без оттенка */
+  --carbon: #080808;      /* фон окна, сцена */
+  --background: #080808;
+  --foreground: #f3f3f3;
+  --dim: #9c9c9c;         /* вторичный текст */
+  --faint: #7a7a7a;       /* подписи, мета */
+  --iron: #4a4a4a;        /* обводка кнопок, неактивное */
+  --panel: #101010;
+  --panel-solid: #101010;
+  --raised: #151515;
+  --hairline: #222222;
+
+  --card: #101010;
+  --card-foreground: #f3f3f3;
+  --popover: #141414;
+  --popover-foreground: #f3f3f3;
+  --primary: #f3f3f3;
+  --primary-foreground: #101010;
+  --secondary: #151515;
+  --secondary-foreground: #f3f3f3;
+  --muted: #191919;
+  --muted-foreground: #7a7a7a;
+  --accent: #1b1b1b;
+  --accent-foreground: #f3f3f3;
+  --destructive: #e5484d;
+  --border: #222222;
+  --input: #333333;
+  --ring: rgb(243 243 243 / 0.5);
+  --radius: 0.5rem;
+
+  /* цвет способа перевода — единственный акцент */
+  --machine: #4fd8c4;
+  --local: #f0b14a;
+  --cloud: #f2709f;
+  --live: #8fd16a;
+  --signal: var(--machine);
+  --signal-foreground: #080808;
+
+  --ok: #8fd16a;
+  --warn: #d4b06a;
+
+  --chart-1: var(--signal);
+  --chart-2: #9c9c9c;
+  --chart-3: #6c6c6c;
+  --chart-4: #4a4a4a;
+  --chart-5: #2a2a2a;
+
+  --sidebar: #080808;
+  --sidebar-foreground: #f3f3f3;
+  --sidebar-primary: #f3f3f3;
+  --sidebar-primary-foreground: #101010;
+  --sidebar-accent: #101010;
+  --sidebar-accent-foreground: #f3f3f3;
+  --sidebar-border: #222222;
+  --sidebar-ring: rgb(243 243 243 / 0.5);
+}
+
+:root[data-mode="local"] { --signal: var(--local); }
+:root[data-mode="cloud"] { --signal: var(--cloud); }
+:root[data-mode="live"]  { --signal: var(--live); }
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  html {
+    @apply font-sans;
+    font-size: 16px;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-size: 14px;
+    line-height: 1.43;
+    overflow: hidden;
+    user-select: none;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--signal) 40%, transparent);
+    color: #fff;
+  }
+  input,
+  textarea,
+  .selectable {
+    user-select: text;
+  }
+  button {
+    cursor: default;
+  }
+  /* тонкие полосы прокрутки в тон пульту */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgb(255 255 255 / 0.09);
+    border: 3px solid transparent;
+    border-radius: 999px;
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgb(255 255 255 / 0.18);
+    background-clip: padding-box;
+  }
+}
+
+@layer components {
+  /* моноширинная подпись: «найдена в Steam», «строк» — обычным регистром */
+  .hud-label {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--faint);
+  }
+  .hud-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  /* бегущая полоса неопределённого прогресса */
+  .bar-indeterminate {
+    position: relative;
+    overflow: hidden;
+  }
+  .bar-indeterminate::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 35%;
+    border-radius: inherit;
+    background: var(--signal);
+    animation: bar-run 1.4s var(--ease-out) infinite;
+  }
+  @keyframes bar-run {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(290%); }
+  }
+  @keyframes live-blink {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
+  }
+  @keyframes caret {
+    0%, 49% { opacity: 1; }
+    50%, 100% { opacity: 0; }
+  }
+  /* мерцание текста статуса — только пока идёт работа */
+  .status-shimmer {
+    background: linear-gradient(90deg, var(--dim) 0%, var(--dim) 35%, var(--foreground) 50%, var(--dim) 65%, var(--dim) 100%);
+    background-size: 250% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: status-shimmer 2.4s linear infinite;
+  }
+  @keyframes status-shimmer {
+    from { background-position: 100% 0; }
+    to { background-position: -150% 0; }
+  }
+  @keyframes page-enter {
+    from { opacity: 0; transform: translateY(4px); }
+  }
+  @keyframes row-in {
+    from { opacity: 0; filter: blur(4px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .status-shimmer { animation: none; color: var(--dim); background: none; }
+    .bar-indeterminate::after {
+      animation-duration: 4s;
+    }
+  }
+}

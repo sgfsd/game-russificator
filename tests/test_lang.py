@@ -44,6 +44,8 @@ def test_detect_language_of_game():
     ("グラス（Hot Shot）", False),
     ("瓶子（Old Coast）", False),
     ("按住Alt键可以使用口诀", False),
+    ("&按下[0Esc]以[2删除][4所有弹窗]。", False),       # клавиша в коде цвета — термин, не английская речь
+    ("&切换[4自动施法] [0(Tab)]", False),
     ("A.D 选择\nSPACE 确定", False),
     ("이 MRI 기계가 작동되어 있고, 뭔가가 안에 껴있는 것 같아요.", False),
     ("「ボクもそうであることを願ってるよ」", False),

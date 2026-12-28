@@ -45,13 +45,15 @@ def _options(cfg: Dict[str, Any], fast: bool = False, lang: str = "en") -> Optio
     from .translation.cloud import PROVIDERS
     opts = dict(cfg)
     mode = cfg.get("mode") or "machine"
-    if fast and mode != "machine" and machine.is_installed() and lang == "en":
+    if fast and machine.is_installed() and lang == "en":
         # на лету переводится только то, чего нет в словаре, и игрок ждёт этот перевод на экране:
-        # машинный отвечает за доли секунды, нейросеть — за секунды (на слабой видеокарте 3–5 с на
-        # строку, плюс загрузка модели). Найденные строки при следующей русификации переводятся
-        # выбранным способом и попадают в словарь
-        log.info("живой перевод — машинный (быстрый), а не «%s»", mode)
+        # OPUS-MT отвечает за доли секунды, Hy-MT2 — около секунды, нейросеть — за секунды (на слабой
+        # видеокарте 3–5 с на строку, плюс загрузка модели). Найденные строки при следующей русификации
+        # переводятся выбранным способом и попадают в словарь
+        if mode != "machine":
+            log.info("живой перевод — машинный (быстрый), а не «%s»", mode)
         mode = "machine"
+        opts["machine_model"] = "opus"
     if mode == "cloud":
         provider = PROVIDERS.get(cfg.get("cloud_provider", ""))
         key = settings.unprotect((cfg.get("cloud_keys") or {}).get(cfg.get("cloud_provider", ""), ""))
@@ -68,8 +70,16 @@ def _options(cfg: Dict[str, Any], fast: bool = False, lang: str = "en") -> Optio
                                                   or (preset and local_llm.model_installed(preset))):
             log.info("локальная нейросеть не установлена — живой перевод машинный")
             mode = "machine"
-    if mode == "machine" and (not machine.is_installed() or lang != "en"):
-        return None
+    if mode == "machine":
+        from .translation import HYMT, OPUS, hymt, machine_engine
+        engine = machine_engine(opts, lang)
+        if engine == HYMT and not (hymt.installed() and local_llm.server_exe() is not None):
+            engine = OPUS if lang == "en" else ""       # Hy-MT2 не скачан — живой перевод его не ждёт
+        if engine == OPUS and not machine.is_installed():
+            engine = HYMT if hymt.installed() and local_llm.server_exe() is not None else ""
+        if not engine:
+            return None
+        opts["machine_model"] = engine
     opts["mode"] = mode
     opts["local_fit_vram"] = True    # живой перевод: игра уже заняла видеопамять — модель по свободному месту
     return opts

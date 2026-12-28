@@ -35,9 +35,14 @@ def detect(game_dir: Path) -> tuple[float, str, list[str]]:
     if rpyc or rpy:
         confidence += 0.3
         reasons.append("скрипты .rpy/.rpyc в game/")
-    if any(game.glob("*.rpa")):
+    rpa = any(game.glob("*.rpa"))
+    if rpa:
         confidence += 0.05
         reasons.append("архивы .rpa")
+    if not (rpyc or rpy or rpa or (game.parent / "renpy").is_dir()):
+        # папка game/ без единого признака Ren'Py — это обёртка раздачи («Раздача/game/Игра.exe»),
+        # а не новелла: иначе игра внутри «определялась» как Ren'Py с нулём строк
+        return 0.0, "", []
     # renpy-дистрибутив: lib/ и renpy/ рядом с game/
     if (game.parent / "renpy").is_dir() or any(game.parent.glob("lib/py*-windows")) \
             or any(game.parent.glob("*.exe")):

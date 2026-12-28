@@ -92,6 +92,10 @@ public class RussificatorUnity : BaseUnityPlugin
     class State
     {
         public string Original;     // последний английский текст, который выставила игра
+#if !IL2CPP
+        public string DialogText;
+        public float DialogSizeBefore, DialogSizeAfter;
+#endif
         public int CheckedLength;   // длина русского текста, для которой проверка уже была
         public int Retries;         // ожидание разметки (размер рамки ещё 0)
         public bool Fitted;         // автоподбор уже включён
@@ -1313,6 +1317,89 @@ public class RussificatorUnity : BaseUnityPlugin
         return false;
     }
 
+    // ---------- русский текст из данных игры XUnity не трогает ----------
+    // Перевод, вписанный прямо в данные игры (таблицы, бандлы), игра показывает уже русским. Но в нём бывает
+    // латиница («DLC», названия) — XUnity считал такой текст непереведённым, убирал из него переносы строк
+    // (IgnoreWhitespaceInDialogue) и отдавал живому переводу, а тот возвращал его как есть — уже одной
+    // строкой: списки и абзацы слипались. Надпись с русским текстом XUnity теперь пропускает
+    // (IgnoreTextComponent), с английским — снова переводит.
+
+    static bool _xuaIgnoreLooked;
+    static object _xuaDefault;
+    static MethodInfo _xuaIgnore, _xuaUnignore;
+    static readonly Dictionary<object, bool> _xuaIgnored = new Dictionary<object, bool>();
+    static bool _xuaIgnoredOverflow;
+
+    static void LookXuaIgnore()
+    {
+        if (_xuaIgnoreLooked) return;
+        try
+        {
+            Type api = FindType("XUnity.AutoTranslator.Plugin.Core.AutoTranslator");
+            Type itf = FindType("XUnity.AutoTranslator.Plugin.Core.ITranslator");
+            PropertyInfo def = api != null ? api.GetProperty("Default", BindingFlags.Static | BindingFlags.Public) : null;
+            _xuaDefault = def != null ? def.GetValue(null, null) : null;
+            if (itf != null)
+            {
+                _xuaIgnore = itf.GetMethod("IgnoreTextComponent", new Type[] { typeof(object) });
+                _xuaUnignore = itf.GetMethod("UnignoreTextComponent", new Type[] { typeof(object) });
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug("XUnity ignore API: " + ex.Message);
+        }
+        // XUnity ещё не загрузился — спросим при следующем тексте; нет нужных методов (старый XUnity) — больше не ищем
+        _xuaIgnoreLooked = _xuaDefault != null || (_xuaIgnore == null && FindType("XUnity.AutoTranslator.Plugin.Core.ITranslator") != null);
+    }
+
+    // Русский текст: кириллицы не меньше латиницы (теги <…> не считаются) и хотя бы три русские буквы.
+    static bool MostlyRussian(string s)
+    {
+        int cyr = 0, lat = 0;
+        bool tag = false;
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (c == '<') tag = true;
+            else if (c == '>') tag = false;
+            else if (tag) continue;
+            else if (c >= 'Ѐ' && c <= 'ӿ') cyr++;
+            else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) lat++;
+        }
+        return cyr >= 3 && cyr >= lat;
+    }
+
+    static void KeepRussianFromXua(object inst, string value)
+    {
+        if (!_xuaIgnoreLooked) LookXuaIgnore();
+        if (_xuaDefault == null || _xuaIgnore == null || _xuaUnignore == null) return;
+        try
+        {
+            object key = KeyOf(inst);
+            if (MostlyRussian(value))
+            {
+                if (_xuaIgnored.ContainsKey(key)) return;
+                if (_xuaIgnored.Count > 20000)
+                {
+                    _xuaIgnored.Clear();
+                    _xuaIgnoredOverflow = true;     // дальше снимаем запрет с любой английской надписи
+                }
+                _xuaIgnore.Invoke(_xuaDefault, new object[] { inst });
+                _xuaIgnored[key] = true;
+            }
+            else if (_xuaIgnored.Remove(key) || _xuaIgnoredOverflow)
+            {
+                _xuaUnignore.Invoke(_xuaDefault, new object[] { inst });
+            }
+        }
+        catch (Exception ex)
+        {
+            _xuaIgnore = null;                      // сбой — больше не вмешиваемся, игра работает дальше
+            _log.LogDebug("XUnity ignore: " + ex.Message);
+        }
+    }
+
     static State StateOf(object inst)
     {
         State st;
@@ -1330,7 +1417,25 @@ public class RussificatorUnity : BaseUnityPlugin
     {
         try
         {
+#if !IL2CPP
+            // A reused text component may display a different (or original)
+            // page. Restore only the size we set, never a game's own update.
+            State previous;
+            if (_states.TryGetValue(KeyOf(__instance), out previous)
+                && previous.DialogText != null && previous.DialogText != value)
+            {
+                previous.DialogText = null;
+                previous.Fitted = false;
+                previous.CheckedLength = previous.Retries = 0;
+                if (Math.Abs((float)_tmpSize.GetValue(__instance, null) - previous.DialogSizeAfter) < .01f)
+                {
+                    _tmpSize.SetValue(__instance, previous.DialogSizeBefore, null);
+                    QueueDialogLayout(_tmpRect.GetValue(__instance, null));
+                }
+            }
+#endif
             if (value == null || value.Length == 0) return;
+            KeepRussianFromXua(__instance, value);
             if (!HasCyrillic(value))
             {
                 StateOf(__instance).Original = value;
@@ -1370,6 +1475,7 @@ public class RussificatorUnity : BaseUnityPlugin
     public static void Tick()
     {
 #if !IL2CPP
+        UpdateDialogLayouts();
         RefreshRebuilt();
         ScanTextMeshes();
         ScanForeign();
@@ -1388,6 +1494,127 @@ public class RussificatorUnity : BaseUnityPlugin
             catch (Exception ex) { _log.LogDebug("fit check failed: " + ex.Message); }
         }
     }
+
+#if !IL2CPP
+    #region AutoHeightDialog
+    // Mono: the text's own RectTransform always fits when a ContentSizeFitter
+    // drives it. A parent vertical layout can still grow beyond the root
+    // canvas. Only consider direct, centred, non-scrolling screen dialogs.
+    static object LayoutValue(object target, string name)
+    {
+        if (target == null) return null;
+        PropertyInfo prop = target.GetType().GetProperty(name);
+        return prop == null ? null : prop.GetValue(target, null);
+    }
+
+    // UnityEngine.UI.Text: BestFit only works for dynamic fonts. A fixed
+    // bitmap atlas has no smaller glyphs. Never claim a resize, change the
+    // overflow policy or set best-fit limits for such a component.
+    static bool UguiCanResize(object inst)
+    {
+        object scalable = LayoutValue(LayoutValue(inst, "font"), "dynamic");
+        return scalable is bool && (bool)scalable;
+    }
+
+    static object LayoutPart(object target, string name)
+    {
+        MethodInfo get = target.GetType().GetMethod("GetComponent", new Type[] { typeof(string) });
+        return get == null ? null : get.Invoke(target, new object[] { name });
+    }
+
+    static float LayoutY(object target, string name)
+    {
+        object v = LayoutValue(target, name);
+        if (v == null) return float.NaN;
+        FieldInfo field = v.GetType().GetField("y");
+        return field == null ? float.NaN : (float)field.GetValue(v);
+    }
+
+    static bool PreferredPanel(object rt)
+    {
+        object fit = LayoutPart(rt, "ContentSizeFitter");
+        return fit != null && Equals(LayoutValue(fit, "enabled"), true)
+            && Convert.ToString(LayoutValue(fit, "verticalFit")) == "PreferredSize"
+            && LayoutPart(rt, "ScrollRect") == null && LayoutPart(rt, "RectMask2D") == null
+            && LayoutPart(rt, "Mask") == null;
+    }
+
+    // 0: leave the normal checks in charge, -1: layout not yet updated.
+    static float DialogSize(object body, float size, float height)
+    {
+        if (body == null || !(size > 1f && height > 4f * size)) return 0f;
+        try
+        {
+            if (!PreferredPanel(body)) return 0f;
+            object panel = LayoutValue(body, "parent");
+            if (panel == null || !PreferredPanel(panel)
+                || !Equals(LayoutValue(LayoutPart(panel, "VerticalLayoutGroup"), "enabled"), true))
+                return 0f;
+            object root = LayoutValue(panel, "parent");
+            if (root == null) return 0f;
+            object canvas = LayoutPart(root, "Canvas");
+            string mode = Convert.ToString(LayoutValue(canvas, "renderMode"));
+            if ((mode != "ScreenSpaceOverlay" && mode != "ScreenSpaceCamera")
+                || !Equals(LayoutValue(canvas, "isRootCanvas"), true)
+                || LayoutPart(root, "ScrollRect") != null || LayoutPart(root, "RectMask2D") != null
+                || LayoutPart(root, "Mask") != null) return 0f;
+            if (!(Math.Abs(LayoutY(panel, "anchorMin") - .5f) < .001f
+                && Math.Abs(LayoutY(panel, "anchorMax") - .5f) < .001f
+                && Math.Abs(LayoutY(panel, "pivot") - .5f) < .001f
+                && Math.Abs(LayoutY(body, "localScale") - 1f) < .001f)) return 0f;
+            float scale = LayoutY(panel, "localScale");
+            float offset = Math.Abs(LayoutY(panel, "anchoredPosition"));
+            float space = (float)LayoutValue(LayoutValue(root, "rect"), "height");
+            float total = (float)LayoutValue(LayoutValue(panel, "rect"), "height");
+            if (!(scale > 0f && space > 1f && offset <= space * .05f)) return 0f;
+            if (total < height - 1f) return -1f;
+
+            // Reserve the current header, footer and padding. Never resize
+            // controls, change the scale of the dialog or shrink below 75%.
+            float limit = (space - 2f * offset) / scale;
+            if (total <= limit + 1f) return 0f;
+            float factor = (limit - (total - height) - 2f) / height;
+            if (!(factor >= .75f && factor < 1f)) return 0f;
+            return (float)Math.Floor(size * factor * 10f) / 10f;
+        }
+        catch { return 0f; } // optional components differ across Unity versions
+    }
+
+    // The child's fitter adjusts its height during the canvas pass. The
+    // vertical group can retain the previous height indefinitely. Defer one
+    // frame and rebuild just the changed hierarchy, never the entire canvas.
+    static readonly List<object> _dialogLayouts = new List<object>();
+
+    static void QueueDialogLayout(object body)
+    {
+        object panel = LayoutValue(body, "parent");
+        if (panel != null && _dialogLayouts.Count < 64 && !_dialogLayouts.Contains(panel))
+            _dialogLayouts.Add(panel);
+    }
+
+    static void UpdateDialogLayouts()
+    {
+        if (_dialogLayouts.Count == 0) return;
+        object[] pending = _dialogLayouts.ToArray();
+        _dialogLayouts.Clear();
+        foreach (object panel in pending)
+        {
+            try
+            {
+                if (!Alive(panel) || !PreferredPanel(panel)) continue;
+                object group = LayoutPart(panel, "VerticalLayoutGroup");
+                if (!Equals(LayoutValue(group, "enabled"), true)) continue;
+                Type api = group.GetType().Assembly.GetType("UnityEngine.UI.LayoutRebuilder");
+                if (api == null) continue;
+                MethodInfo rebuild = api.GetMethod("ForceRebuildLayoutImmediate",
+                    BindingFlags.Static | BindingFlags.Public);
+                if (rebuild != null) rebuild.Invoke(null, new object[] { panel });
+            }
+            catch (Exception) { } // optional UI types, or the dialog was dismissed
+        }
+    }
+    #endregion
+#endif
 
     static void Check(object inst)
     {
@@ -1419,6 +1646,31 @@ public class RussificatorUnity : BaseUnityPlugin
             }
             return;
         }
+#if !IL2CPP
+        if (!tmp && !UguiCanResize(inst)) return;
+        if (tmp && !(bool)_tmpAuto.GetValue(inst, null))
+        {
+            float current = (float)_tmpSize.GetValue(inst, null);
+            float adjusted = DialogSize(rt, current, h);
+            if (adjusted < 0f && ++st.Retries < 5)
+            {
+                object key = KeyOf(inst);
+                if (!_queued.ContainsKey(key)) { _queued[key] = true; _queue.Add(inst); }
+                return;
+            }
+            if (adjusted > 0f && adjusted < current)
+            {
+                _tmpSize.SetValue(inst, adjusted, null);
+                QueueDialogLayout(rt);
+                st.DialogText = s;
+                st.DialogSizeBefore = current;
+                st.DialogSizeAfter = adjusted;
+                st.Fitted = true;
+                if (_fitLogged++ < 100) _log.LogInfo("Dialog bounds: " + NameOf(inst) + " " + current + " -> " + adjusted);
+                return;
+            }
+        }
+#endif
         st.CheckedLength = s.Length;
         if (tmp && (bool)_tmpAuto.GetValue(inst, null))
         {

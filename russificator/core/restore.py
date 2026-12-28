@@ -13,12 +13,17 @@ def restore_backups(game_dir: Path) -> Tuple[int, List[str]]:
     """Вернуть игру к исходному состоянию. Возвращает (сколько файлов, заметки)."""
     game_dir = Path(game_dir)
     backup = GameBackup(game_dir)
-    if backup.exists:
+    # begin() записывает пустой манифест ещё до загрузки зависимостей.
+    # Его нельзя считать архивом старой версии и копировать manifest.json поверх игры.
+    if backup.exists or backup.pending:
         rpy_touched = [rel for rel in [*backup.modified, *backup.created] if rel.endswith(".rpy")]
         count, notes = backup.restore()
-        _drop_renpy_bytecode(game_dir, rpy_touched)
+        if rpy_touched:
+            _drop_renpy_bytecode(game_dir, rpy_touched)
         notes.append("Готово: игра возвращена к оригиналу.")
         return count, notes
+    if backup.manifest_path.exists():
+        raise OSError(f"Пустой или повреждённый манифест: {backup.manifest_path}")
     if (game_dir / BACKUP_DIR).is_dir():
         return _restore_legacy(game_dir)
     return 0, ["Русификация в этой папке не найдена — откатывать нечего."]

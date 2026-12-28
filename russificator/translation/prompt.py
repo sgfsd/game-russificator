@@ -109,6 +109,26 @@ def parse_reply(text: str) -> Dict[str, str]:
     raise ValueError("в ответе модели нет JSON с переводами")
 
 
+#: законченная пара «"id": "перевод"» (или «"id": "1", "translation": "…"») в обрезанном JSON-ответе
+_PAIR_RE = re.compile(r'"(\d{1,4})"\s*:\s*"((?:[^"\\\n]|\\.)*)"(?=\s*[,}])')
+_ITEM_RE = re.compile(r'"id"\s*:\s*"?(\d{1,4})"?\s*,\s*"(?:translation|text|ru)"\s*:\s*"((?:[^"\\\n]|\\.)*)"(?=\s*[,}])')
+
+
+def parse_partial(text: str) -> Dict[str, str]:
+    """Строки, которые модель успела дописать до обрыва ответа (лимит длины, зацикливание на одной
+    строке): только пары с закрытой кавычкой и запятой или скобкой после неё — недописанная строка
+    в результат не попадает."""
+    text = _THINK_RE.sub("", text or "")
+    out: Dict[str, str] = {}
+    for rx in (_PAIR_RE, _ITEM_RE):
+        for m in rx.finditer(text):
+            try:
+                out.setdefault(m.group(1), json.loads('"' + m.group(2) + '"'))
+            except ValueError:
+                continue
+    return out
+
+
 def _normalize(data) -> Dict[str, str]:
     out: Dict[str, str] = {}
     if isinstance(data, dict):

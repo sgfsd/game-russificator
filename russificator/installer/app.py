@@ -387,7 +387,7 @@ class App:
             meta.append(str(pkg.info["translator"]))
         self.meta_lbl.configure(text=" · ".join(meta))
         if st.get("translated"):
-            self.fact_lbls[0].configure(text=f"Переведёт текст игры на русский (строк: {_n(st['translated'])})")
+            self.fact_lbls[0].configure(text=f"Записей с переводом в архиве: {_n(st['translated'])}")
         notes = [n for n in pkg.info.get("notes") or [] if n]
         if notes:
             self.note_lbl.configure(text="\n".join("• " + n for n in notes[:3]))
@@ -532,7 +532,8 @@ class App:
         text = "Запускайте игру как обычно — через Steam, ярлык или её .exe.\nAlt+T в игре переключает перевод и оригинал."
         if notes:
             text += "\n\n" + "\n".join(notes[:3])
-        self._show_done(True, "Готово! Игра на русском.", text, play=True)
+        title = "Установлено с ограничениями" if res.get("partial") else "Русификатор установлен"
+        self._show_done(True, title, text, play=True)
 
     def _on_removed(self, notes) -> None:
         self.busy = False
@@ -654,6 +655,14 @@ def selftest() -> int:
     for name, good in (("font", ensure_font() is not None), ("logo", _resource("installer/logo48.png") is not None)):
         ok &= good
         lines.append(("ok   " if good else "FAIL ") + name)
+    try:
+        from ..overlay.words import lexicon
+        present = bool(lexicon())
+        ok &= present
+        lines.append(("ok   " if present else "FAIL ") + "lexicon")
+    except Exception:  # noqa: BLE001
+        ok = False
+        lines.append(f"FAIL lexicon: {traceback.format_exc()}")
     for name, fn in (("install rpgmaker mv (reinject)", _selftest_reinject), ("delta patch", _selftest_delta)):
         try:
             fn()

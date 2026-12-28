@@ -37,7 +37,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .. import net, paths
 from ..core.universal import Entry
-from . import markup
+from . import colloquial, markup, runs
 from .markup import join_soft_wraps, rewrap
 from .base import StatusFn, Translator, TranslatorError, _noop
 from .filters import spelled_in_cyrillic
@@ -88,6 +88,18 @@ def big_installed() -> bool:
 def argos_installed() -> bool:
     d = model_dir()
     return (d / "model" / "model.bin").is_file() and (d / "sentencepiece.model").is_file()
+
+
+_OPUS_ID = "mt:opus-tc-big-en-ru-2022"
+
+
+def _argos_id(directory: Path) -> str:
+    try:
+        data = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+        version = data.get("package_version") if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        version = None
+    return f"mt:argos-en-ru-{version or 'unknown'}"
 
 
 def is_installed() -> bool:
@@ -264,20 +276,78 @@ class _BigModel:
     """OPUS-MT tc-big: своя модель sentencepiece для исходного текста и для перевода, метка языка
     ``>>rus<<`` перед предложением."""
 
-    def __init__(self, d: Path, threads: int):
-        import ctranslate2
-        types = ctranslate2.get_supported_compute_types("cpu")
-        compute = "int8" if "int8" in types else "float32"
-        self.tr = ctranslate2.Translator(str(d), device="cpu", compute_type=compute, inter_threads=1,
-                                         intra_threads=threads)
+    def __init__(self, d: Path, threads: int, batch: bool = False):
+        self.tr = _ct2_translator(d, threads, batch)
         self.src = load_spm(d / "source.spm")
         self.tgt = load_spm(d / "target.spm")
 
     def run(self, sentences: List[str]) -> List[str]:
         pieces = [[BIG_TARGET] + p + ["</s>"] for p in self.src.encode(sentences, out_type=str)]
-        results = self.tr.translate_batch(pieces, beam_size=2, max_batch_size=32,
-                                          max_decoding_length=min(512, max(len(p) for p in pieces) * 3 + 10))
-        return [self.tgt.decode(r.hypotheses[0]) for r in results]
+        return [self.tgt.decode(h) for h in _ct2_run(self.tr, pieces)]
+
+
+def thread_layout(threads: int, batch: bool = False) -> Tuple[int, int]:
+    """(сколько пачек переводится разом, потоков на пачку) для ``threads`` потоков процессора.
+
+    Замер на 16 потоках (480 строк игры): один переводчик в 8 потоков — 4,0 строки/с, четыре по 4 потока
+    — 6,2 строки/с при тех же переводах: матрицы модели малы, больше 4 потоков на пачку почти не дают.
+
+    ``batch`` — русификация игры целиком (пачек много, сервис перевода шлёт их по нескольку разом): копии
+    модели по одному-два потока. Потоки внутри одной копии почти всё время ждут друг друга, а процессор при
+    этом загружен. Замер 2026-12-16, 128 строк Undertale 2 на 4 потоках: одна копия в 4 потока — 81 с и
+    202 с процессора, четыре копии по потоку — 35 с и 84 с. Переводы те же до буквы: ctranslate2 считает
+    пачку одинаково, на скольких бы потоках она ни шла. Живой перевод (строка за строкой) — без ``batch``:
+    там одну строку быстрее считают несколько потоков."""
+    threads = max(1, int(threads))
+    if batch:
+        copies = min(threads, BATCH_COPIES)
+        return copies, max(1, threads // copies)
+    if threads < 8:
+        return 1, threads
+    return threads // 4, 4
+
+
+#: больше копий модели при переводе игры целиком не нужно: каждая — ещё ~30 МБ памяти
+BATCH_COPIES = 8
+
+
+def _out_of_memory(exc: Exception) -> bool:
+    return isinstance(exc, MemoryError) or any(s in str(exc).lower() for s in (
+        "failed to allocate memory", "out of memory", "bad_alloc", "cannot allocate memory"))
+
+
+def _load_failure(exc: Exception) -> TranslatorError:
+    if _out_of_memory(exc):
+        return TranslatorError("Не хватает оперативной памяти для модели перевода. "
+                               "Закройте лишние приложения и повторите с меньшим числом потоков.")
+    return TranslatorError(f"Не удалось загрузить модель перевода: {str(exc) or type(exc).__name__}. "
+                           "Проверьте файлы модели.")
+
+
+def _ct2_translator(d: Path, threads: int, batch: bool = False):
+    import ctranslate2
+    types = ctranslate2.get_supported_compute_types("cpu")
+    compute = "int8" if "int8" in types else "float32"
+    inter, intra = thread_layout(threads, batch)
+    try:
+        return ctranslate2.Translator(str(d), device="cpu", compute_type=compute, inter_threads=inter,
+                                      intra_threads=intra)
+    except (RuntimeError, MemoryError) as exc:
+        if inter <= 1 or not _out_of_memory(exc):
+            raise
+        log.warning("Для %s копий модели не хватает памяти. Повтор с одной копией.", inter)
+    # Let the failed constructor and its traceback go before allocating again.
+    return ctranslate2.Translator(str(d), device="cpu", compute_type=compute, inter_threads=1,
+                                  intra_threads=1)
+
+
+def _ct2_run(tr, pieces: List[List[str]]) -> List[List[str]]:
+    """Перевод пачки: ctranslate2 сам сортирует строки по длине и делит на пачки по числу токенов
+    (короткие подписи идут сотнями разом, длинные абзацы — по несколько), пачки расходятся по
+    переводчикам ``inter_threads``."""
+    results = tr.translate_batch(pieces, beam_size=2, max_batch_size=600, batch_type="tokens",
+                                 max_decoding_length=min(512, max(len(p) for p in pieces) * 3 + 10))
+    return [r.hypotheses[0] for r in results]
 
 
 def remove() -> None:
@@ -288,19 +358,37 @@ def remove() -> None:
 class MachineTranslator(Translator):
     title = "Машинный перевод (офлайн)"
     context_aware = False
-    max_batch_items = 48
-    max_batch_chars = 5000
+    #: пачка крупная: её строки делятся между несколькими переводчиками (thread_layout)
+    max_batch_items = 128
+    max_batch_chars = 12000
     parallel = 1
 
     def __init__(self, threads: int = 0):
-        self.threads = threads or min(8, os.cpu_count() or 2)
+        self.threads = threads or min(16, os.cpu_count() or 2)
+        self.batch = False
         self._tr = None
         self._sp = None
         self._big: Optional[_BigModel] = None
-        self.cache_id = "mt:argos-en-ru"
+        # Estimate for the progress dialog only. _load resolves the model that actually worked.
+        self.cache_id = _OPUS_ID if big_installed() or not argos_installed() else _argos_id(model_dir())
+
+    def for_batch(self) -> None:
+        """Перевод игры целиком: копия модели на поток и столько же пачек разом (см. :func:`thread_layout`).
+        Переводы те же, а быстрее и с меньшей нагрузкой на процессор."""
+        if self.batch:
+            return
+        self.batch = True
+        self.parallel = thread_layout(self.threads, True)[0]
+        if self._tr is not None or self._big is not None:
+            self.close()               # модель загружена для живого перевода — prepare загрузит заново
 
     def supports(self, lang: str) -> bool:
         return lang == "en"           # обе модели (OPUS-MT, Argos) — с английского на русский
+
+    def for_language(self, lang: str):
+        """Машинный переводчик для игры на другом языке — Hy-MT2 (33 языка)."""
+        from .hymt import HyMTTranslator
+        return HyMTTranslator()
 
     # ---------- подготовка ----------
 
@@ -323,30 +411,21 @@ class MachineTranslator(Translator):
     def _load(self) -> None:
         if big_installed():
             try:
-                self._big = _BigModel(big_dir(), self.threads)
-                self.cache_id = "mt:opus-tc-big-en-ru-2022"
+                self._big = _BigModel(big_dir(), self.threads, self.batch)
+                self.cache_id = _OPUS_ID
                 return
             except Exception as exc:  # noqa: BLE001
                 log.warning("основная модель перевода не загрузилась (%s) — запасная", exc)
                 if not argos_installed():
-                    raise TranslatorError(f"Не удалось загрузить модель перевода: {exc}. "
-                                          "Попробуйте удалить модель и скачать заново.")
+                    raise _load_failure(exc) from exc
         import ctranslate2
         d = model_dir()
         try:
-            meta = json.loads((d / "metadata.json").read_text(encoding="utf-8"))
-            self.cache_id = f"mt:argos-en-ru-{meta.get('package_version', '1')}"
-        except (OSError, ValueError):
-            pass
-        types = ctranslate2.get_supported_compute_types("cpu")
-        compute = "int8" if "int8" in types else "float32"
-        try:
-            self._tr = ctranslate2.Translator(str(d / "model"), device="cpu", compute_type=compute,
-                                              inter_threads=1, intra_threads=self.threads)
+            self._tr = _ct2_translator(d / "model", self.threads, self.batch)
         except Exception as exc:  # noqa: BLE001
-            raise TranslatorError(f"Не удалось загрузить модель перевода: {exc}. "
-                                  "Попробуйте удалить модель и скачать заново.")
+            raise _load_failure(exc) from exc
         self._sp = load_spm(d / "sentencepiece.model")
+        self.cache_id = _argos_id(d)
 
     # ---------- перевод ----------
 
@@ -357,11 +436,15 @@ class MachineTranslator(Translator):
         if self._big is not None:
             return self._big.run(sentences)
         pieces = self._sp.encode(sentences, out_type=str)
-        results = self._tr.translate_batch(pieces, beam_size=2, max_batch_size=32,
-                                           max_decoding_length=min(512, max(len(p) for p in pieces) * 3 + 10))
-        return [self._sp.decode(r.hypotheses[0]) for r in results]
+        return [self._sp.decode(h) for h in _ct2_run(self._tr, pieces)]
 
     def memory_ns(self, source: str) -> str:
+        if colloquial.affected(source):
+            return self.cache_id + ":spoken"
+        if _accented(source):
+            return self.cache_id + ":latin-word"
+        if _BRAND_RE.search(source):
+            return self.cache_id + ":brand"         # до версии 6 названия переводились словами («раздор»)
         if join_soft_wraps(source)[1] is not None:
             return self.cache_id + ":wrap"
         if _framed_phrase(source):
@@ -376,20 +459,29 @@ class MachineTranslator(Translator):
         # Регистра и КАПСА переводятся повторно в обычном регистре; 4 — оставшиеся английскими слова
         # обычного регистра — повтор с другим концом фразы; 5 — подписи по словарю интерфейса (и в
         # несколько строк, и с «!»/«:»), пословный перевод Заглавного Регистра, полноширинные знаки и
-        # слова вида «WorkBench»
-        return 5
+        # слова вида «WorkBench»; 6 — названия площадок внутри фразы («Join our Discord!») не переводятся
+        # 7 — буква вне словаря внутри латинского слова не отделяется от него
+        # 8 — проверка приписок к переводу на другом языке.
+        # 9 — разделители и пропущенные апострофы разговорной речи.
+        return 9
 
     def redo(self, source: str, translation: str, old_version: int) -> bool:
         return ((old_version < 1 and join_soft_wraps(source)[1] is not None)
                 or (old_version < 2 and _framed_phrase(source))
                 or (old_version < 3 and _decap(source) != source and _leftover(source, translation or "") > 0)
                 or (old_version < 4 and self.stale(source, translation or ""))
-                or (old_version < 5 and _redo_v5(source, translation or "")))
+                or (old_version < 5 and _redo_v5(source, translation or ""))
+                or (old_version < 6 and _brand_lost(source, translation or ""))
+                or (old_version < 7 and _split_word_lost(source, translation))
+                or (old_version < 8 and _added_latin_tail(source, translation))
+                or (old_version < 9 and colloquial.affected(source)))
 
     def stale(self, source: str, translation: str) -> bool:
         """Запомненный перевод с непереведённым обычным словом оригинала («Кто cares») или сделанный до
         правил версии 5 («REPLAY» → «ВОСПРОИЗВЕСТИ», «Главная Блюда»): переводится заново."""
-        return _leftover_common(source, translation) > 0 or _redo_v5(source, translation)
+        return (_leftover_common(source, translation) > 0 or _redo_v5(source, translation)
+                or _brand_lost(source, translation) or _split_word_lost(source, translation)
+                or _added_latin_tail(source, translation))
 
     def translate_texts(self, texts: List[str]) -> List[str]:
         """Перевести произвольные строки (с защитой разметки). Для тестов и сервера перевода.
@@ -398,14 +490,34 @@ class MachineTranslator(Translator):
         переводится целиком и раскладывается обратно на столько же строк."""
         layouts = []
         joined = []
+        runs_of = []
         for text in texts:
+            text, lengths = runs.squeeze(text)       # «HAAAAAAAAAAAH» → «HAAAH»: иначе «Аааааа…» на 90 букв
+            runs_of.append(lengths)
             j, layout = join_soft_wraps(text)
             joined.append(j)
             layouts.append(layout)
         done = self._translate_lines(joined)
-        return [rewrap(d, layout) if layout else d for d, layout in zip(done, layouts)]
+        return [runs.expand(rewrap(d, layout) if layout else d, lengths)
+                for d, layout, lengths in zip(done, layouts, runs_of)]
+
+    def probe_counts(self, texts: List[str]) -> List[str]:
+        """Local CPU inference only, using an already loaded model."""
+        if self.source_lang != "en" or (self._tr is None and self._big is None):
+            return []
+        return self.translate_texts(texts)
 
     def _translate_lines(self, texts: List[str]) -> List[str]:
+        # Keep the original entry, memory key, and engine command boundaries.
+        # Only the text sent to the local English model is normalized.
+        parts = [colloquial.parts(text) for text in texts]
+        if all(len(row) == 1 for row in parts):
+            return self._translate_units([row[0] for row in parts])
+        answers = iter(self._translate_units([part for row in parts for part in row[::2] if part]))
+        return ["".join(part if i % 2 or not part else next(answers) for i, part in enumerate(row))
+                for row in parts]
+
+    def _translate_units(self, texts: List[str]) -> List[str]:
         out: List[Optional[str]] = [None] * len(texts)
         plans: List[Tuple[int, List[Tuple[str, List[str], str, List[Tuple[str, str, str, bool]]]]]] = []
         queue: List[str] = []
@@ -425,13 +537,14 @@ class MachineTranslator(Translator):
             for line in text.split("\n"):
                 masked, originals, sign = markup.mask(line, self._signs())
                 masked = self._mask_unknown(_for_model(masked), originals, sign)
+                masked = _mask_brands(masked, originals, sign)
                 sentences = []
                 # маркер, приклеенный к слову («&0Warning:»), мешает модели перевести само слово:
                 # ей он даётся через пробел, а после перевода приклеивается обратно (unmask)
                 for sent in self._sentences(_spaced(masked, sign), always=self._big is not None):
                     lead, core, trail = _strip(sent)
                     caps = _is_caps(core)
-                    src = core.lower().capitalize() if caps else core
+                    src = colloquial.sentence_case(core) if caps else core
                     if markup.has_latin(core.replace(sign, " ")):
                         enqueue(src)
                     sentences.append((lead, src, trail, caps))
@@ -479,6 +592,7 @@ class MachineTranslator(Translator):
                 if _inner_capitals(alt) < _inner_capitals(done[k]) and not _leftover(queue[k], alt):
                     done[k] = alt[:1].upper() + alt[1:]
 
+        self._retry_added_tail(queue, done)
         for i, lines in plans:
             result_lines = []
             ok_all = True
@@ -502,6 +616,23 @@ class MachineTranslator(Translator):
                 out[i] = self._translate_by_segments(texts[i])
         return [_no_unknown(o) if o is not None else t for o, t in zip(out, texts)]
 
+    def _retry_added_tail(self, queue: List[str], done: List[str]) -> None:
+        """Ask for another translation, never just cut off a suspicious ending."""
+        retry = [k for k, src in enumerate(queue) if _added_latin_tail(src, done[k])]
+        if not retry:
+            return
+        alternatives = self._run([_repunct(queue[k]) for k in retry])
+        for k, alt in zip(retry, alternatives):
+            src, prev = queue[k], done[k]
+            alt = _unrepunct(src, alt)
+            # A shorter answer is not necessarily a better one. Check the
+            # masked tokens as well as literal digits before unmasking.
+            if (not _added_latin_tail(src, alt) and _leftover(src, alt) <= _leftover(src, prev)
+                    and re.findall(r"[@#&*$]?\d+", src) == re.findall(r"[@#&*$]?\d+", alt)
+                    and markup.same_markup(src, alt)
+                    and len(_RU_LETTER.findall(alt)) >= .8 * len(_RU_LETTER.findall(prev))):
+                done[k] = alt
+
     def _signs(self) -> str:
         """Знаки маркеров разметки, которые модель знает и переносит в перевод как есть: большая
         модель не знает «@» и «#» (вместо них «⁇» — маркер терялся, и строка переводилась по
@@ -516,8 +647,8 @@ class MachineTranslator(Translator):
         или теряет — они прячутся маркерами, как разметка, и возвращаются на место."""
         sp = self._big.src if self._big is not None else self._sp
         out = []
-        for ch in masked:
-            if _keep(sp, ch):
+        for keep, ch in _pieces(sp, masked):
+            if keep:
                 originals.append(ch)
                 out.append(f"{sign}{len(originals) - 1}")
             else:
@@ -531,7 +662,10 @@ class MachineTranslator(Translator):
             chunks = [part for is_tag, c in markup.split_by_markup(line)
                       for part in ([(True, c)] if is_tag else self._split_unknown(c))]
             todo = [c for is_tag, c in chunks if not is_tag and markup.has_latin(c)]
-            done = dict(zip(todo, self._run([c.strip() for c in todo])))
+            inputs = [c.strip() for c in todo]
+            translated = self._run(inputs)
+            self._retry_added_tail(inputs, translated)
+            done = dict(zip(todo, translated))
             rebuilt = []
             for is_tag, c in chunks:
                 if not is_tag and c in done:
@@ -546,8 +680,7 @@ class MachineTranslator(Translator):
         """Кусок текста → [(это_вставка, текст)]: символы вне словаря модели — как вставки."""
         sp = self._big.src if self._big is not None else self._sp
         out: List[Tuple[bool, str]] = []
-        for ch in text:
-            tag = _keep(sp, ch)
+        for tag, ch in _pieces(sp, text):
             if out and not tag and not out[-1][0]:
                 out[-1] = (False, out[-1][1] + ch)
             else:
@@ -592,6 +725,37 @@ class MachineTranslator(Translator):
         self._big = None
 
 
+# SentencePiece may know all but one letter of a Latin name. Returning just that
+# letter after translating the fragments produces a mixed-script word.
+_LATIN = r"[A-Za-zÀ-ÖØ-öø-ɏḀ-ỿ\u0300-\u036f]"
+_LATIN_WORD = re.compile(rf"{_LATIN}+(?:[-'’]{_LATIN}+)*")
+_MIXED_WORD = re.compile(r"[А-Яа-яЁё][À-ÖØ-öø-ɏḀ-ỿ\u0300-\u036f]|[À-ÖØ-öø-ɏḀ-ỿ][А-Яа-яЁё]")
+
+
+def _accented(text: str) -> bool:
+    return not text.isascii() and any(not m[0].isascii() for m in _LATIN_WORD.finditer(text))
+
+
+def _split_word_lost(source: str, translation: str) -> bool:
+    return bool(translation and _accented(source) and _MIXED_WORD.search(translation)
+                and not _MIXED_WORD.search(source))
+
+
+def _pieces(sp, text: str):
+    pos = 0
+    if not text.isascii():
+        for m in _LATIN_WORD.finditer(text):
+            word = m[0]
+            if word.isascii() or not any(_keep(sp, ch) for ch in word if not ch.isascii()):
+                continue
+            for ch in text[pos:m.start()]:
+                yield _keep(sp, ch), ch
+            yield True, word
+            pos = m.end()
+    for ch in text[pos:]:
+        yield _keep(sp, ch), ch
+
+
 _unknown_cache: Dict[Tuple[int, str], bool] = {}
 
 
@@ -608,6 +772,25 @@ def _unknown(sp, ch: str) -> bool:
     if key not in _unknown_cache:
         _unknown_cache[key] = sp.unk_id() in sp.encode(ch, out_type=int)
     return _unknown_cache[key]
+
+
+#: названия площадок и соцсетей внутри фразы: модель переводила их словами («Join our Discord!!!» →
+#: «Присоединяйтесь к нашему раздору!!!», Flowers and Deities). «Steam» в начале строки — может быть «пар»
+_BRAND_RE = re.compile(r"(?<![\w.@-])(?:Discord|Patreon|Twitter|YouTube|Twitch|Kickstarter|Reddit|TikTok|"
+                       r"Instagram|Facebook|Bluesky|Ko-fi|Tumblr|GitHub|Boosty|Telegram|itch\.io|"
+                       r"(?<!^)Steam(?:works)?)(?![\w-])")
+
+
+def _mask_brands(masked: str, originals: List[str], sign: str) -> str:
+    def repl(m: "re.Match") -> str:
+        originals.append(m.group(0))
+        return f"{sign}{len(originals) - 1}"
+    return _BRAND_RE.sub(repl, masked)
+
+
+def _brand_lost(source: str, translation: str) -> bool:
+    """Название площадки из оригинала пропало из перевода (переведено словом)."""
+    return any(m.group(0) not in translation for m in _BRAND_RE.finditer(source))
 
 
 def _spaced(masked: str, sign: str) -> str:
@@ -653,6 +836,19 @@ def _inner_capitals(tr: str) -> int:
     """Сколько слов перевода не в начале написано с заглавной (кириллица; аббревиатуры не в счёт)."""
     words = re.findall(r"[А-ЯЁа-яё][а-яё]+", tr)
     return sum(1 for w in words[1:] if w[0].isupper())
+
+
+_RU_LETTER = re.compile("[а-яё]", re.I)
+_LATIN_TAIL = re.compile(r"[А-Яа-яЁё][.,!?…]?[ \t]+([A-Z]?[a-z]{2,24}(?:[ \t]+[a-z]{2,24}){1,3})[.!?…]*\s*$")
+
+
+def _added_latin_tail(src: str, tr: str) -> bool:
+    # Only an unquoted phrase following Cyrillic prose. Copied words, titled
+    # names, abbreviations, single labels and technical tags are inconclusive.
+    if not tr or not (m := _LATIN_TAIL.search(tr)):
+        return False
+    words = set(re.findall("[a-z]+", src.lower()))
+    return any(word not in words for word in m[1].lower().split())
 
 
 def _leftover_common(src: str, tr: str) -> int:

@@ -29,10 +29,12 @@ from . import ruby_marshal as M
 _DQ = r'"(?:[^"\\]|\\.)*"'
 _SQ = r"'(?:[^'\\]|\\.)*'"
 _LIT = rf"(?:{_DQ}|{_SQ})"
-_CONST_RE = re.compile(rf"^[ \t]*([A-Z]\w*)[ \t]*=[ \t]*({_LIT})[ \t]*(?:#.*)?$", re.M)
+# «\r?» — скрипты из редактора RPG Maker хранятся с переводами строк Windows (CRLF), а «$» в режиме re.M
+# стоит только перед «\n»: без этого весь модуль Vocab VX Ace и меню XP оставались английскими
+_CONST_RE = re.compile(rf"^[ \t]*([A-Z]\w*)[ \t]*=[ \t]*({_LIT})[ \t]*(?:#[^\r\n]*)?\r?$", re.M)
 _ADD_COMMAND_RE = re.compile(rf"\badd_command\(\s*({_LIT})\s*,")
 _DRAW_TEXT_RE = re.compile(rf"\bdraw_text\((?:[^()\n]|\([^()\n]*\))*?,\s*({_LIT})\s*(?:,\s*[\w.:]+\s*)?\)")
-_XP_MENU_RE = re.compile(rf"^[ \t]*s\d+[ \t]*=[ \t]*({_LIT})[ \t]*(?:#.*)?$", re.M)
+_XP_MENU_RE = re.compile(rf"^[ \t]*s\d+[ \t]*=[ \t]*({_LIT})[ \t]*(?:#[^\r\n]*)?\r?$", re.M)
 _TEXT_CONST = re.compile(r"TEXT|VOCAB|NAME|HELP|MESSAGE|MSG|TITLE|COMMAND|CMD|LABEL|CAPTION|HEADER|DESC|WORD|"
                          r"TERM|PROMPT|STRING|INFO|TIP|HINT|QUESTION|ANSWER|CHOICE|OPTION|BUTTON|MENU", re.I)
 _NOT_TEXT_CONST = re.compile(r"FILE|IMAGE|PICTURE|ICON|_SE$|^SE_|BGM|BGS|SOUND|FONT|SWITCH|VARIABLE|_ID$|^ID_|"

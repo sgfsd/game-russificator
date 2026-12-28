@@ -7,6 +7,14 @@ import time
 from russificator import updates
 
 
+def test_stable_channel_and_prerelease_upgrade():
+    assert updates.is_newer("v4.1.0", "4.1.0-beta.2")
+    assert not updates.is_newer("v4.1.0-beta.3", "4.1.0")
+    assert not updates.is_newer("v4.2.0-beta.1", "4.1.0")
+    assert not updates.is_newer("v4.0.9", "4.1.0-beta.2")
+    assert updates.is_newer("v4.2.0", "4.1.0-beta.2")
+
+
 def test_version_compare():
     assert updates.is_newer("2.1.1", "2.1.0")
     assert updates.is_newer("v3.0", "2.9.9")

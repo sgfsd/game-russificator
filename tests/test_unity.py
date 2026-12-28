@@ -229,6 +229,25 @@ def test_pinned_mod_archives_cover_every_download():
     assert xunity.TMP_FONTS_URL.rsplit("/", 1)[-1] in xunity.PINNED
 
 
+def test_bepinex6_has_copies_on_github():
+    """Issue #7: BepInEx 6 качался только с builds.bepinex.dev, а он из России молчит — игры на IL2CPP не
+    русифицировались. Теперь первыми идут копии во вложениях релиза программы и те же файлы через прокси."""
+    from russificator import __version__
+    from russificator.engines.unity.detect import UnityGame
+    g = UnityGame(root=Path("."), data=Path("."), exe=None, backend="il2cpp", arch="x64", version="2022.3.62f2",
+                  uses_tmp=False)
+    urls = xunity.sources(xunity.bepinex_url(g))
+    assert urls[0] == ("https://github.com/sgfsd/game-russificator/releases/download/"
+                       f"v{__version__}/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.788-5b766a3.zip")
+    assert any(u.startswith("https://gh-proxy.com/https://github.com/sgfsd/") for u in urls)
+    assert urls.index(xunity.bepinex_url(g)) > 1                           # builds.bepinex.dev — запасной
+    assert sorted(xunity.RELEASE_COPIES) == ["BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.788+5b766a3.zip",
+                                             "BepInEx-Unity.IL2CPP-win-x86-6.0.0-be.788+5b766a3.zip"]
+    mono = UnityGame(root=Path("."), data=Path("."), exe=None, backend="mono", arch="x64", version="2021.3.1f1",
+                     uses_tmp=False)
+    assert not any("sgfsd" in u for u in xunity.sources(xunity.bepinex_url(mono)))   # он и так на GitHub
+
+
 def test_bepinex_entrypoint_is_monobehaviour(tmp_path):
     """Загрузчик BepInEx стартует из MonoBehaviour..cctor: из Application..cctor XUnity создаёт свой
     компонент раньше, чем движок готов, — старые Unity (Crawl, 5.4) падали прямо при запуске."""
@@ -758,7 +777,9 @@ def test_xunity_case_variants_label_and_verbatim_rules():
     assert any(r.startswith("r:") and "Hello" in r and r.endswith("Привет, $1.") for r in rules)
     assert any(r.startswith("sr:") and "coins" in r for r in rules)       # текстовая вставка — по словарю
     assert len(xunity.label_rules()) == 4 and len(xunity.number_rules()) == 3
-    assert not xunity.template_rules({'Failed: "{0}" - Unknown': 'Ошибка: "{0}"'})   # кавычки ломают XUnity
+    quoted = xunity.template_rules({'Failed: "{0}" - Unknown': 'Ошибка: "{0}"'})
+    assert len(quoted) == 1
+    assert xunity.decode_line(quoted[0])[1] == '"Ошибка: "$1""'
 
 
 def test_utage_book_display_column_is_trusted():
@@ -1309,6 +1330,48 @@ def test_direct_patch_csv_and_json():
     assert not is_phrase("E_story_131") and not is_phrase("Main Menu")
 
 
+_RECORDS = ("@Version\r\n&Version\r\n&版本\r\n\r\n@FullScreen\r\n&Full Screen\r\n&全屏模式\r\n\r\n"
+            "@MusicVolume\r\n&Music\r\n&背景音乐\r\n\r\n@KillEnemy1\r\n&Your opponent has realized you are unbeatable."
+            "\r\nHe accepted his fate of defeat.\r\n&你的对手已意识到你不可被战胜。\r\n他接受了自己失败的命运。\r\n\r\n"
+            "@Tut_1\r\n&So, you are the new [0Deathmatch Commander]?\r\n%Welcome, welcome.\r\n\r\n&所以，你就是那位新晋的[0死斗]？\r\n"
+            "%欢迎，欢迎。\r\n\r\n@Quick\r\n&Use number keys for [4quick casting].\r\n&使用数字键[4快速施法]。\r\n\r\n"
+            "@Hotkeys\r\n&Hotkeys\r\n&快捷键一览\r\n\r\n@Sound\r\n&Sound Effects\r\n&音效\r\n\r\n"
+            "@Blood\r\n&Blood Density\r\n&鲜血密度\r\n")
+
+
+def test_record_tables_take_every_english_value():
+    """Issue #9 (Flowers and Deities): таблица «@ключ / &английский / &китайский» читалась построчно как
+    простой текст — подписи «Full Screen», «Music» отсеивались, многострочные значения рвались."""
+    from russificator.engines.unity import text_assets
+    got = []
+    text_assets.extract(_RECORDS, got.append)
+    assert got == ["&Version", "&Full Screen", "&Music",
+                   "&Your opponent has realized you are unbeatable.\nHe accepted his fate of defeat.",
+                   "&So, you are the new [0Deathmatch Commander]?", "Welcome, welcome.",
+                   "&Use number keys for [4quick casting].", "&Hotkeys", "&Sound Effects", "&Blood Density"]
+    assert text_assets.records("Hello world.\nJust text, many lines.\n" * 20) is None
+
+
+def test_record_tables_are_translated_in_place():
+    """Перевод вписывается в английскую колонку таблицы: игра сама делает из «[4…]» цвет уже на русском
+    тексте — в словаре XUnity искать нечего. Китайская колонка и ключи не трогаются; перевод, который
+    сломал бы разметку записи (потерял «&», начал строку с «&»), не пишется."""
+    from russificator.engines.unity.direct import patch_document
+    full = {"&Full Screen": "&Полный экран", "&Music": "&Музыка",
+            "&Your opponent has realized you are unbeatable.\nHe accepted his fate of defeat.":
+                "&Противник понял, что вас не одолеть.\nОн принял поражение.",
+            "Welcome, welcome.": "Добро пожаловать.",
+            "&Use number keys for [4quick casting].": "&Цифры — [4быстрое заклинание].",
+            "&Hotkeys": "Горячие клавиши",                          # потерян «&» — не пишется
+            "&Sound Effects": "&Звуки\n&Эффекты"}                   # строка с «&» — новая запись
+    new, n = patch_document(_RECORDS, {}, full)
+    assert n == 5
+    assert "@FullScreen\r\n&Полный экран\r\n&全屏模式\r\n" in new
+    assert "&Противник понял, что вас не одолеть.\r\nОн принял поражение.\r\n&你的对手" in new
+    assert "\r\n%Добро пожаловать.\r\n" in new and "&Цифры — [4быстрое заклинание].\r\n" in new
+    assert "&Hotkeys\r\n" in new and "&Sound Effects\r\n" in new
+
+
 def test_direct_utage_book_writes_only_the_shown_column():
     """Сценарий UTAGE: перевод — в колонку English (её игра показывает), любой длины и с повторами;
     команды, аргументы-ключи персонажей, голос и японская колонка — как были."""
@@ -1616,3 +1679,93 @@ def test_template_tail_goes_to_dictionary():
     got = xunity.template_fragments({"{0} points!": "{0} очков!", "Added {0} points!": "Добавлено {0} баллов!",
                                      "{0} coins left": "осталось {0} монет", "{0}/{1}": "{0}/{1}"})
     assert got == {"points!": "очков!"}
+
+
+def _net_rule_to_py(line):
+    """Правило XUnity «r:"…"=…» → (регулярка Python, замена) для проверки в тестах."""
+    import re
+    k, v = xunity.decode_line(line)
+    pat = re.match(r'^r:"(.*)"$', k, re.S).group(1)
+    rep = re.sub(r'\$\{(\d+)\}|\$(\d+)|\$\$',
+                 lambda m: '$' if m.group(0) == '$$' else '\\g<' + (m.group(1) or m.group(2)) + '>', v)
+    return re.compile(pat), rep
+
+
+def test_markup_rules_match_text_the_game_rebuilt():
+    """Issue #9: игра показывает «&Use number keys for [4quick casting].» как «Use number keys for
+    <color=#9DE58A>quick casting</color>.» — по словарю не совпадало. Правило ловит готовую строку с любыми
+    тегами на месте кодов и переносит их в перевод; знак «&» игра убирает — есть и запись без него."""
+    pairs = {"&Use number keys for [4quick casting].": "&Цифрами — [4быстрое заклинание].",
+             "&Melee [Token:Crit]Crits deal [0200%] damage.": "&В ближнем бою [Token:Crit]криты наносят [0200%] урона.",
+             "&Pop-Up Scale": "&Масштаб окон",
+             "&Choose [0Combat Style].": "&Выберите [0Стиль боя]."}
+    exact, rules = xunity.markup_rules(pairs)
+    assert exact == {"Pop-Up Scale": "Масштаб окон"}
+    compiled = [_net_rule_to_py(r) for r in rules]
+
+    def apply(text):
+        for rx, rep in compiled:
+            if rx.match(text):
+                return rx.sub(rep, text)
+        return None
+    assert apply("Use number keys for <color=#9DE58A>quick casting</color>.") == \
+        "Цифрами — <color=#9DE58A>быстрое заклинание</color>."
+    assert apply("Melee <sprite=9>Crits deal <color=#EFD885>200%</color> damage.") == \
+        "В ближнем бою <sprite=9>криты наносят <color=#EFD885>200%</color> урона."
+    # игра ещё и добавила значок в начало строки
+    assert apply("<sprite=23>Choose <color=#EFD885>Combat Style</color>.") == \
+        "<sprite=23>Выберите <color=#EFD885>Стиль боя</color>."
+    assert apply("Something else entirely") is None
+
+
+def test_llm_gets_game_codes_as_tags():
+    from russificator.translation import markup
+    text, changed = markup.codes_as_tags("&As [Token:Morale][0 Morale] decreases, [2Wavering Stacks] grow.")
+    assert changed and text == "&As [Token:Morale]<c0> Morale</c0> decreases, <c2>Wavering Stacks</c2> grow."
+    assert markup.tags_as_codes("&Когда [Token:Morale]<c0> мораль</c0> падает, <c2>стаки</c2> растут.") == \
+        "&Когда [Token:Morale][0 мораль] падает, [2стаки] растут."
+    assert markup.tokens("[3 DOLLARS] and [1]") == ["[3", "]"]      # пустой код «[1]» (сноска) — текст
+    assert markup.codes_as_tags("Press <c1>X</c1> [2now]") == ("Press <c1>X</c1> [2now]", False)
+
+
+def test_record_value_keeps_paragraphs():
+    """«&[0Core Changes:]…↵↵[0Unit Balance:]…» — одно значение с абзацами: игра читает его до следующего «&».
+    Раньше пустая строка обрывала значение, вторая половина не находилась и оставалась английской."""
+    from russificator.engines.unity import text_assets
+    from russificator.engines.unity.direct import patch_document
+    text = "".join(f"@K{i}\n&Label {i}\n&标签{i}\n\n" for i in range(8)) + \
+        "@Notes\n&[0Core Changes:]\n- Added a hero.\n\n[0Unit Balance:]\n- Faster units.\n&[0核心]\n- 英雄\n\n@End\n&End\n&完\n"
+    got = []
+    text_assets.extract(text, got.append)
+    assert "&[0Core Changes:]\n- Added a hero.\n\n[0Unit Balance:]\n- Faster units." in got
+    tr = "&[0Главное:]\n- Новый герой.\n\n[0Баланс:]\n- Отряды быстрее."
+    new, n = patch_document(text, {}, {"&[0Core Changes:]\n- Added a hero.\n\n[0Unit Balance:]\n- Faster units.": tr})
+    assert n == 1 and "@Notes\n" + tr + "\n&[0核心]" in new
+
+
+def test_rescue_pass_takes_readable_phrases_only():
+    """Второй проход: встреченная, но не взятая отбором строка идёт в словарь показа, если читается как
+    фраза; куски склейки, составные имена, пути и сообщения отладки — нет."""
+    col = extract._Collector()
+    col.add("Start Game", extract.TextKind.UI, "text")
+    seen = {
+        "Start Game": "text",                              # уже взята
+        "for true captains only...": "field",
+        "1 MORE FLOOR": "code",
+        "Noodles are great": "field",
+        " TO RESTART": "code",                             # кусок склейки
+        "Blue color (": "code",
+        "unity-imgui-container": "code",                   # составное имя
+        "Non-Repudiation": "code",
+        "Fonts & Materials/": "code",                      # путь
+        "Failed to load the texture": "code",              # отладка
+        "Assets/Scenes/Main Menu.unity": "field",
+        "playerHealth value": "field",
+        "**ANY CAMERA**": "field",
+    }
+    seen.update({"Blue Button %d" % i: "field" for i in range(1, 9)})   # ряд имён кнопок геймпада
+    for text, origin in seen.items():
+        col.see(text, origin)
+    assert extract.rescue(col) == 3
+    taken = {t for t in col.items if t not in col.confident}
+    assert taken == {"for true captains only...", "1 MORE FLOOR", "Noodles are great"}

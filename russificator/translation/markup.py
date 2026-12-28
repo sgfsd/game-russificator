@@ -20,10 +20,17 @@ from collections import Counter
 from functools import lru_cache
 from typing import Iterator, List, Tuple
 
+# операнд подстановки-выражения Ren'Py: число, имя, player.stats["hp"], len(items)
+_OPERAND = r"(?:\d+(?:\.\d+)?|[A-Za-z_][\w.]*(?:\[[\w\"']*\])?(?:\([\w.,\"' ]{0,40}\)(?:\.\w+)*)?)"
+
 _PARTS = [
     r"\{\{|\}\}|\[\[",                               # экранированные скобки Ren'Py
+    r"\\tl\{[^{}\n]{0,80}\}",                          # \tl{Ключ} — строка таблицы языков VisuStella (MZ)
     r"\\[A-Za-z]{1,4}\[[^\]\n]{0,40}\]",              # \C[2] \V[1] \N[1] \I[64] \FS[20]
     r"\\[A-Za-z]{1,4}<[^>\n]{0,40}>",                 # \n<Имя> (плагины RPG Maker)
+    # длинные коды VisuStella: \OutlineWidth[0] \FontChange<Komika> \HexColor<#000000>. Не с «n», «r», «t»:
+    # «\nSomething<b>» — литеральный перевод строки и слово с тегом, а не код
+    r"\\(?![nrt])[A-Za-z]{5,24}(?:\[[^\]\n]{0,40}\]|<[^>\n]{0,60}>)",
     r"\\[{}$.|!><^\\]",                               # \{ \. \| \! (RPG Maker)
     r"\\[nrt]",                                       # литеральные \n \t внутри строки
     # «/n» — перенос строки у части игр (Mad Island: «My bad.../nI'm ready now...»). Без этого «nI'm»
@@ -33,9 +40,24 @@ _PARTS = [
     r"(?<=[^\w\s])/n|/n(?![^\W\d_])|/n(?=[A-ZА-ЯЁ])",
     r"\\[A-Za-z](?![A-Za-z])",                        # \G и прочие однобуквенные коды
     r"\{[^{}\n]{0,80}\}",                             # {w} {0} {color=#fff} {/b} {player}
+    # подстановка-выражение Ren'Py 8: [player.moves_max + 1] [gold*2] [len(items) - 1]. Переводчик менял
+    # имена внутри («[Игрока.moves_max + 1]»), и игра падала с NameError. Нужны имя и цифра, точка, «_» или
+    # скобка: «[Left - Right]» — это текст, «[4+5]» — код цвета игры вокруг «+5» (см. bcode)
+    r"\[(?=[^\]\n]*[\d._(])(?=[^\]\n]*[A-Za-z_])\s*" + _OPERAND + r"(?:\s*(?:\*\*|//|[-+*/%])\s*" + _OPERAND + r")+\s*(?:![a-z]+)?\]",
+    # обращение к коду без пробелов: [emojis.get(1)] [name.upper()!t] [player.skills['attack'].energy]
+    # [emojis.get(player.skills['heal'].energy)] — имя, за которым идут «.поле», «[ключ]», «(аргументы)»
+    r"\[[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\[\]\s]{1,30}\]|\([^()\n]{0,60}\))+(?:![a-z]+)?\]",
     r"\[[A-Za-z_][\w.!:]*(?:\[[\w\"']*\])?\]",        # [player] [p.name!c] [items[0]]
     # BBCode NGUI: цвет [1b130a] [ff000080] и его конец [-], [b] [/i] [u] [s] [c] [sub] [sup] [url=…]
     r"\[(?:[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?|-|/?[biusc]|/?su[bp]|/?url(?:=[^\]\n]{0,200})?)\]",
+    # код цвета игры вокруг текста: «[4quick casting]», «[0 Morale]», «[275%]» (цвет 2, текст «75%») —
+    # Flowers and Deities, issue #9. «[4» и парная «]» — разметка (игра делает из них <color=…>), текст
+    # между ними переводится. Раньше вся скобка выглядела для нейросети как вставка «[player]» и
+    # оставалась английской
+    r"(?P<bcode>\[\d(?=[^\[\]\n]{1,300}\]))",
+    # «%» вплотную за концом фразы и перед заглавной — разрыв страницы реплики («…observing them.%Use [4WASD]…»,
+    # Flowers and Deities): без этого машинный переводчик склеивал «%Use» в одно слово и не переводил
+    r"(?<=[.!?…~。！？])%(?=[A-Z\[&\"«“])",
     r"</?[A-Za-z][\w\-]*(?:[= ][^<>\n]{0,300})?/?>",  # <b> </color> <size=20> <a class="x" href="…">
     r"<<[^<>\n]{0,80}>>",                             # <<макросы>>
     r"%\([A-Za-z_]\w*\)[-+0#]*\d*(?:\.\d+)?[sdifr]",  # %(name)s
@@ -70,13 +92,61 @@ def plain_compound(word: str) -> bool:
     return word.isalpha() and word.lower() in _lexicon()
 
 
+_BCLOSE_RE = re.compile(r"\]")
+
+
 def markup_matches(text: str) -> Iterator["re.Match"]:
-    """Вставки строки по порядку (совпадения :data:`MARKUP_RE` без обычных слов вида «WorkBench»)."""
-    for m in MARKUP_RE.finditer(text or ""):
+    """Вставки строки по порядку (совпадения :data:`MARKUP_RE` без обычных слов вида «WorkBench»; у кода
+    цвета «[4…]» — ещё и его закрывающая «]»)."""
+    text = text or ""
+    close = None
+    for m in MARKUP_RE.finditer(text):
+        if close is not None and m.start() >= close.start():
+            yield close
+            close = None
         camel = m.group("camel")
         if camel and plain_compound(camel):
             continue
         yield m
+        if m.group("bcode"):
+            close = _BCLOSE_RE.search(text, m.end())   # внутри скобок других скобок нет (см. bcode)
+    if close is not None:
+        yield close
+
+
+def bracket_codes(text: str) -> bool:
+    """Есть ли в строке коды цвета игры «[4текст]»."""
+    return any(m.re is MARKUP_RE and m.group("bcode") for m in markup_matches(text))
+
+
+_TAG_OPEN_RE = re.compile(r"<c(\d{1,2})>")
+_TAG_CLOSE_RE = re.compile(r"</c\d{1,2}>")
+
+
+def codes_as_tags(text: str) -> Tuple[str, bool]:
+    """Для нейросети: «[4quick casting]» → «<c4>quick casting</c4>». Квадратные скобки модель считает
+    вставкой вроде «[player]» и оставляет текст в них английским, а тег — переводит внутри. Второе
+    значение — была ли замена (тогда перевод возвращается обратно :func:`tags_as_codes`)."""
+    if not text or _TAG_OPEN_RE.search(text) or _TAG_CLOSE_RE.search(text) or not bracket_codes(text):
+        return text, False
+    out, pos, stack = [], 0, []
+    for m in markup_matches(text):
+        out.append(text[pos:m.start()])
+        if m.re is MARKUP_RE and m.group("bcode"):
+            stack.append(m.group(0)[1:])
+            out.append(f"<c{stack[-1]}>")
+        elif m.re is _BCLOSE_RE and stack:
+            out.append(f"</c{stack.pop()}>")
+        else:
+            out.append(m.group(0))
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out), True
+
+
+def tags_as_codes(translation: str) -> str:
+    """Обратно к кодам игры: «<c4>быстрое сотворение</c4>» → «[4быстрое сотворение]»."""
+    return _TAG_CLOSE_RE.sub("]", _TAG_OPEN_RE.sub(lambda m: "[" + m.group(1), translation or ""))
 
 
 def tokens(text: str) -> List[str]:
@@ -94,9 +164,44 @@ def _replace(text: str, repl) -> str:
     return "".join(out)
 
 
+_PAIRED = re.compile(r"^([<{\[])(/?)([A-Za-z][\w-]*)(?:[= ][^>\]}\n]*)?[>}\]]$")
+_POSITIONAL = re.compile(r"%[-+0#]*\d*(?:\.\d+)?[sdifxXeEgGc]$")
+
+
+def _structure(text: str, paired: set):
+    """Track nesting, nonempty spans and positional printf arguments, not word order."""
+    stack, spans, args = [], [], []
+    for match in markup_matches(text):
+        token = match.group()
+        if _POSITIONAL.fullmatch(token):
+            args.append(token)
+        tag = _PAIRED.match(token)
+        if not tag or (tag[1], tag[3]) not in paired or token.endswith("/>"):
+            continue
+        name = (tag[1], tag[3])
+        if not tag[2]:
+            stack.append((name, token, match.end()))
+        elif not stack or stack[-1][0] != name:
+            # Some games use literal/unpaired tags. Keep them only in their original order.
+            return None
+        else:
+            _, opening, start = stack.pop()
+            spans.append((opening, token, stack[-1][1] if stack else "", bool(text[start:match.start()].strip())))
+    return None if stack else (Counter(spans), args)
+
+
 def same_markup(source: str, translation: str) -> bool:
-    """Совпадает ли набор вставок (порядок может меняться — это нормально)."""
-    return Counter(tokens(source)) == Counter(tokens(translation))
+    """Named substitutions and complete styled spans may move. Their contents and nesting stay valid."""
+    a, b = tokens(source), tokens(translation)
+    if not a and not b:
+        return True
+    if Counter(a) != Counter(b):
+        return False
+    paired = {(m[1], m[3]) for t in a if (m := _PAIRED.match(t)) and m[2]}
+    if not paired:
+        return [t for t in a if _POSITIONAL.fullmatch(t)] == [t for t in b if _POSITIONAL.fullmatch(t)]
+    before = _structure(source, paired)
+    return a == b if before is None else before == _structure(translation, paired)
 
 
 def missing_markup(source: str, translation: str) -> List[str]:
@@ -282,6 +387,70 @@ def rewrap(text: str, layout) -> str:
     return "\n".join(out)
 
 
+_STYLE_EDGE = re.compile(r"[<{](/?)(?:b|i|u|s|color|size|font|alpha|strong|em)(?:[= ][^>}\n]*)?[>}]", re.I)
+_RUS_WORD = re.compile(r"[А-Яа-яЁё]{2,}")
+
+
+def _word_edge(left: str, right: str) -> bool:
+    """A conservative word break for already translated, unspaced CJK spans."""
+    a = _RUS_WORD.match(left[::-1])
+    b = _RUS_WORD.match(right)
+    if not a or not b:
+        return False
+    # Do not split the letters of an animated word. Require two long runs,
+    # a capital or an actual phrase in one of the spans.
+    return (min(len(a[0]), len(b[0])) >= 4 or b[0][0].isupper()
+            or bool(re.search(r"[а-яё] [а-яё]", left + "\n" + right, re.I)))
+
+
+def _align_gaps(source: str, translation: str) -> str:
+    """Match occurrences, not tag values. Skip reordered or missing markers."""
+    before = list(markup_matches(source))
+    if not before:
+        return translation
+    after = list(markup_matches(translation))
+    tags = [m[0] for m in before]
+    if tags != [m[0] for m in after]:
+        return translation
+
+    def gaps(text, matches):
+        return [text[:matches[0].start()]] + [
+            text[a.end():b.start()] for a, b in zip(matches, matches[1:])
+        ] + [text[matches[-1].end():]]
+
+    src, dst = gaps(source, before), gaps(translation, after)
+    for i in range(1, len(tags)):
+        if not src[i] and dst[i].isspace():
+            dst[i] = ""
+    for i, tag in enumerate(tags):
+        # A value in coloured brackets is a reliable anchor only when its
+        # digits, delimiters and position survived the translation.
+        if (tag == "]" and i and re.fullmatch(r"\[\d", tags[i - 1])
+                and src[i] == dst[i] and re.fullmatch(r"[+−~\d.,%\-]+", src[i])):
+            sep = re.match(r"([;,:])[ \t]+(?=[^\W\d_])", src[i + 1])
+            if sep:
+                dst[i + 1] = re.sub(r"^" + re.escape(sep[1]) + r"?(?=[А-Яа-яЁё])",
+                                    sep[0], dst[i + 1], count=1)
+
+    from .lang import CJK_RE
+    if CJK_RE.search(source):
+        # Only decorative tags. A wait, substitution or other command is
+        # not evidence of a word boundary. Place spaces outside the style.
+        for i, left in enumerate(src[:-1]):
+            if not CJK_RE.fullmatch(left[-1:]):
+                continue
+            j = i + 1
+            while j < len(tags) and not src[j] and not dst[j]:
+                j += 1
+            if not CJK_RE.fullmatch(src[j][:1]) or not _word_edge(dst[i], dst[j]):
+                continue
+            styles = [_STYLE_EDGE.fullmatch(t) for t in tags[i:j]]
+            if all(styles):
+                k = next((i + p for p, m in enumerate(styles) if not m[1]), j)
+                dst[k] = (" " + dst[k]) if k == j else (dst[k] + " ")
+    return dst[0] + "".join(t + gap for t, gap in zip(tags, dst[1:]))
+
+
 def normalize_layout(source: str, translation: str) -> str:
     """Убрать «самодеятельность» переводчика в вёрстке строки.
 
@@ -301,12 +470,7 @@ def normalize_layout(source: str, translation: str) -> str:
     src_end = source.rstrip()[-1:] if source.strip() else ""
     if src_end and src_end not in ".!?…:;。！？：；．" and re.search(r"(?<!\.)\.\s*$", translation):
         translation = re.sub(r"\.(\s*)$", r"\1", translation)
-    found = list(markup_matches(source))
-    for a, b in zip(found, found[1:]):
-        if a.end() == b.start():
-            translation = re.sub(re.escape(a.group(0)) + r"\s+" + re.escape(b.group(0)),
-                                 lambda _m, s=a.group(0) + b.group(0): s, translation)
-    return translation
+    return _align_gaps(source, translation)
 
 
 def split_by_markup(text: str) -> List[Tuple[bool, str]]:

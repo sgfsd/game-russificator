@@ -10,6 +10,20 @@
      "from": "палуб", "to": "колод"}
    ],
    "terms": {"Deck": "Колода", "deck": "колода", "Decks": "Колоды", "decks": "колоды"}
+  },
+  "turns": {
+   "_comment": "пошаговая игра: «End Turn» машинный перевод даёт «Конец поворота» (Assembly City, renpy-rpg)",
+   "detect": "\\b(?:end|next|enemy|your|player|per|each|this|last)\\s+turns?\\b|\\bturns\\s+(?:left|remaining)\\b|\\bturn\\s+(?:order|limit|count)\\b",
+   "min_count": 2,
+   "min_share": 0.002,
+   "stems": [
+    {"when": "(?i)\\bturns?\\b",
+     "unless": "\\bturn(?:ed|ing)?\\s+(?:left|right|around|back|on|off|into|out|up|down|away|over|towards?)\\b|\\bturns\\s+(?:right|around|back|on|off|into|out|up|down|away|over|towards?)\\b|\\b(?:take|make)\\s+a\\s+(?:left|right|wrong|sharp)?\\s*turn\\b",
+     "from": "поворот(?!н)", "to": "ход"},
+    {"when": "(?i)\\bturns?\\b",
+     "unless": "\\bturn(?:ed|ing)?\\s+(?:left|right|around|back|on|off|into|out|up|down|away|over|towards?)\\b|\\bturns\\s+(?:right|around|back|on|off|into|out|up|down|away|over|towards?)\\b",
+     "from": "оборот(?!н)", "to": "ход"}
+   ]
   }
  }
 }

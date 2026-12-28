@@ -44,6 +44,9 @@ class GameBackup:
         #: (по нему «Мои игры» видят, что обновление игры затёрло перевод)
         self.snapshot_state: Dict[str, List[int]] = {}
         self.info: Dict[str, object] = {}    # чем и когда русифицировано (для «Моих игр»)
+        #: внедрение начато и не закончено (программу закрыли посреди него — шрифты и часть файлов не
+        #: поставлены): «Мои игры» показывают «Русификация не закончена», а не «Игра на русском»
+        self.pending = False
         self._load()
 
     # ---------- манифест ----------
@@ -61,6 +64,7 @@ class GameBackup:
             self.created = [rel for rel in list(created) if self._safe(rel)]
             self.snapshot_state = {rel: v for rel, v in dict(data.get("snapshot", {})).items() if self._safe(rel)}
             self.info = dict(data.get("info", {}))
+            self.pending = bool(data.get("pending", False))
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
@@ -78,6 +82,8 @@ class GameBackup:
         data = {"version": 2, "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "modified": self.modified, "created": self.created,
                 "snapshot": self.snapshot_state, "info": self.info}
+        if self.pending:
+            data["pending"] = True
         tmp = self.manifest_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(self.manifest_path)
@@ -164,8 +170,14 @@ class GameBackup:
                 out.append(rel)
         return out
 
+    def begin(self) -> None:
+        """Внедрение перевода начато: до :meth:`snapshot` русификация считается незаконченной."""
+        self.pending = True
+        self._save()
+
     def snapshot(self, info: Optional[Dict[str, object]] = None) -> None:
         """Запомнить состояние файлов сразу после русификации (и чем русифицировано)."""
+        self.pending = False
         state: Dict[str, List[int]] = {}
         for rel in self._files():
             if len(state) >= 20000:
@@ -231,6 +243,13 @@ class GameBackup:
     def restore(self) -> Tuple[int, List[str]]:
         """Вернуть оригиналы и удалить созданное. Возвращает (файлов, заметки)."""
         notes: List[str] = []
+        # Потерянная копия не должна приводить к удалению остальных оригиналов.
+        for rel, expected in self.modified.items():
+            src = self.root / rel
+            if not src.is_file() or paths.inside(self.root, rel) is None:
+                raise OSError(f"Нет резервной копии оригинала: {rel}")
+            if expected and _sha1(src) != expected:
+                raise OSError(f"Повреждена резервная копия оригинала: {rel}")
         updated = self.forget_updated()
         if updated:
             notes.append(f"Игра обновилась после русификации: {len(updated)} файл(ов) уже новые — "
@@ -239,23 +258,21 @@ class GameBackup:
         for rel in list(self.modified):
             src = self.root / rel
             dest = self.game_dir / rel
-            if src.is_file():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dest)
-                restored += 1
-            else:
-                notes.append(f"Нет копии оригинала: {rel}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            restored += 1
         removed = 0
         for rel in sorted(self.created, key=len, reverse=True):
             p = self.game_dir / rel
             if p.is_dir():
-                shutil.rmtree(p, ignore_errors=True)
+                shutil.rmtree(p)
                 removed += 1
             elif p.exists():
                 p.unlink()
                 removed += 1
             _prune_empty(p.parent, self.game_dir)
-        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.root)
+        self.pending = False
         self.modified, self.created = {}, []
         self.snapshot_state, self.info = {}, {}
         if removed:
