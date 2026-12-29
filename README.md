@@ -5,7 +5,14 @@
 получите русскую версию. Движок определяется сам, оригинальные файлы сохраняются, откат —
 одной кнопкой.
 
-[![Последняя версия](https://img.shields.io/github/v/release/sgfsd/game-russificator?label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F)](https://github.com/sgfsd/game-russificator/releases/latest)
+> [!IMPORTANT]
+> **Новогодняя бета 2.7.0-beta.2 уже вышла!** (Windows x64)
+>
+> [**Скачать бету (ZIP)**](https://github.com/sgfsd/game-russificator/releases/download/beta-2027-01/Russificator-win64.zip) · [Что нового и известные ограничения](https://github.com/sgfsd/game-russificator/releases/tag/beta-2027-01)
+>
+> Это предварительная версия: распакуйте её отдельно и сначала попробуйте на копии игры.
+
+[![Новогодняя бета](https://img.shields.io/badge/beta-2.7.0--beta.2-blue)](https://github.com/sgfsd/game-russificator/releases/tag/beta-2027-01)
 [![Скачиваний](https://img.shields.io/github/downloads/sgfsd/game-russificator/total?label=%D1%81%D0%BA%D0%B0%D1%87%D0%B8%D0%B2%D0%B0%D0%BD%D0%B8%D0%B9)](https://github.com/sgfsd/game-russificator/releases)
 [![Лицензия: GPL v3](https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-GPL--3.0-blue)](LICENSE)
 
@@ -87,9 +94,9 @@ NGUI получили кириллицу. Кнопки «Accept», «Log», «Sk
 
 ## Скачать
 
-### ⬇ [Скачать последнюю версию (Russificator-win64.zip)](https://github.com/sgfsd/game-russificator/releases/latest/download/Russificator-win64.zip)
+### ⬇ [Скачать новогоднюю бету 2.7.0-beta.2 (Russificator-win64.zip)](https://github.com/sgfsd/game-russificator/releases/download/beta-2027-01/Russificator-win64.zip)
 
-1. Скачайте архив по ссылке выше (что нового — на странице [последней версии](../../releases/latest)).
+1. Скачайте архив по ссылке выше (что нового — на странице [бета-релиза](https://github.com/sgfsd/game-russificator/releases/tag/beta-2027-01)).
 2. Распакуйте в любую папку (лучше не в `Program Files`) и запустите `Russificator.exe`.
 3. Если Windows покажет «Система Windows защитила ваш компьютер» — «Подробнее» → «Выполнить в
    любом случае». Почему так происходит и что с этим делать, честно разобрано
